@@ -21,6 +21,7 @@ import json
 import logging
 import math
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -74,6 +75,12 @@ VPN_STATUS_POLL = 2
 IP_SETTLE_TIMEOUT = 60
 IP_SETTLE_POLL = 4
 ROW_DELAY = 3
+# Pacing between listings, so the bot works at a person's speed instead of hammering Etsy.
+# Seconds to wait after each listing (a random value in the range), and a longer break every few listings.
+# Override in stores.json: "pacing": {"row_delay": [25, 70], "break_every": 12, "break_seconds": [120, 300]}
+ROW_PAUSE = (25, 70)
+BREAK_EVERY = 12
+BREAK_PAUSE = (120, 300)
 CHROME_CONNECT_TIMEOUT = 35
 SIGN_IN_TIMEOUT = 300
 MAX_PHOTOS = 10
@@ -932,6 +939,63 @@ class HumanCheckTimeout(RuntimeError):
     """Etsy login or human check was still showing after SIGN_IN_TIMEOUT. The run stops; Chrome stays open."""
 
 
+class EtsyAccessRestricted(HumanCheckTimeout):
+    """Etsy answered "Access is temporarily restricted". The run stops at once: retrying only makes it last longer."""
+
+
+_RESTRICTED_JS = """
+const text = (document.body && document.body.innerText || '').slice(0, 3000);
+return /access is temporarily restricted|temporarily blocked|unusual activity/i.test(text);
+"""
+
+
+def etsy_access_restricted(driver: WebDriver) -> bool:
+    try:
+        return bool(driver.execute_script(_RESTRICTED_JS))
+    except Exception as exc:
+        if _browser_gone(exc):
+            raise
+        return False
+
+
+def _restricted_error() -> EtsyAccessRestricted:
+    return EtsyAccessRestricted(
+        "Etsy says 'Access is temporarily restricted'. The bot stopped so it does not make this worse. "
+        "Wait a few hours, then send the Remaining file again, in smaller batches."
+    )
+
+
+def pacing_settings(cfg: dict) -> dict:
+    custom = cfg.get("pacing") if isinstance(cfg.get("pacing"), dict) else {}
+
+    def pair(key: str, default: tuple) -> tuple:
+        value = custom.get(key)
+        try:
+            low, high = float(value[0]), float(value[1])
+            return (min(low, high), max(low, high))
+        except (TypeError, ValueError, IndexError, KeyError):
+            return default
+
+    try:
+        every = int(custom.get("break_every", BREAK_EVERY))
+    except (TypeError, ValueError):
+        every = BREAK_EVERY
+    return {"row": pair("row_delay", ROW_PAUSE), "every": every, "break": pair("break_seconds", BREAK_PAUSE)}
+
+
+def human_row_pause(done: int, total: int, pacing: dict) -> None:
+    """Waits a random time between listings, and a longer break every few. Nothing after the last one."""
+    if done >= total:
+        return
+    seconds = random.uniform(*pacing["row"])
+    if pacing["every"] > 0 and done % pacing["every"] == 0:
+        seconds += random.uniform(*pacing["break"])
+        log.info("Taking a longer break (%d listings done): about %d seconds.", done, seconds)
+    else:
+        log.info("Waiting about %d seconds before the next listing.", seconds)
+    time.sleep(seconds)
+
+
 _HUMAN_CHECK_JS = """
 function visible(el) {
     const r = el.getBoundingClientRect();
@@ -965,6 +1029,8 @@ def wait_for_human_or_login(driver: WebDriver, timeout: int = SIGN_IN_TIMEOUT) -
     start = time.time()
     warned = False
     while time.time() - start < timeout:
+        if etsy_access_restricted(driver):
+            raise _restricted_error()
         if not human_check_showing(driver):
             if warned:
                 log.info("Etsy check is gone. Continuing.")
@@ -1568,8 +1634,10 @@ def step_1_open_add_listing(driver: WebDriver) -> None:
     """Listing manager -> Add a listing -> Standard list -> the standard editor (Photo & Video tab)."""
     log.info("Step 1: Opening the standard Etsy listing editor...")
     for attempt in range(1, 4):
-        driver.get(ETSY_LISTINGS_URL)
-        time.sleep(4)
+        # Already on the listing manager (Etsy returns there after a listing): no need to load it again.
+        if attempt > 1 or "/tools/listings" not in (driver.current_url or ""):
+            driver.get(ETSY_LISTINGS_URL)
+            time.sleep(4)
         wait_for_human_or_login(driver)
         if not _click_exact_text(driver, ["Add a listing"], timeout=15):
             log.warning("The 'Add a listing' button was not found (try %s of 3).", attempt)
@@ -1583,6 +1651,8 @@ def step_1_open_add_listing(driver: WebDriver) -> None:
             log.info("The standard listing editor is open.")
             return
         log.warning("The standard editor did not open (try %s of 3).", attempt)
+    if etsy_access_restricted(driver):
+        raise _restricted_error()
     _save_step_debug(driver, "step1_debug.png")
     raise RuntimeError(
         "Could not open Etsy's standard listing editor: the 'Add a listing' -> 'Standard list' path did not lead to the "
@@ -2659,6 +2729,7 @@ def process_store(
     expected_ip = (store_info.get("ip") or "").strip()
     vpn_account = (store_info.get("vpn") or store_name).strip()
     port = int(cfg.get("debug_port") or 9222)
+    pacing = pacing_settings(cfg)
     driver: Optional[WebDriver] = None
     chrome_proc: Optional[subprocess.Popen] = None
     keep_chrome_open = False
@@ -2704,7 +2775,7 @@ def process_store(
                 row.detail = str(exc)
             if on_progress:
                 on_progress()
-            time.sleep(ROW_DELAY)
+            human_row_pause(idx, len(rows), pacing)
 
     except HumanCheckTimeout:
         keep_chrome_open = True
