@@ -9,7 +9,7 @@ import random
 import time
 from pathlib import Path
 
-COOLDOWN_SECONDS = 6 * 60 * 60
+COOLDOWN_SECONDS = 6
 
 
 class HumanCheckTimeout(RuntimeError):
@@ -34,6 +34,9 @@ class TrafficGuard:
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
             until = float(data["blocked_until"])
+            # Older state files stored a six-hour deadline without a start time.
+            started = float(data.get("restricted_at", until - 6 * 60 * 60))
+            until = min(until, started + COOLDOWN_SECONDS)
             if not 0 < until < float("inf"):
                 raise ValueError("invalid cooldown")
         except (OSError, ValueError, TypeError, KeyError) as exc:
@@ -43,14 +46,15 @@ class TrafficGuard:
         remaining = until - time.time()
         if remaining > 0:
             raise EtsyAccessRestricted(
-                f"Etsy access cooldown: {int(remaining / 60) + 1} minutes remaining. "
+                f"Etsy access cooldown: {int(remaining) + 1} seconds remaining. "
                 "Wait, then check Etsy manually before resubmitting remaining rows."
             )
 
     def record_restriction(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.path.with_suffix(".tmp")
-        temporary.write_text(json.dumps({"blocked_until": time.time() + COOLDOWN_SECONDS}), encoding="utf-8")
+        now = time.time()
+        temporary.write_text(json.dumps({"restricted_at": now, "blocked_until": now + COOLDOWN_SECONDS}), encoding="utf-8")
         temporary.replace(self.path)
 
     def before_navigation(self):

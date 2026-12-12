@@ -188,10 +188,11 @@ searches are cached for ten minutes in the current browser session only; a new
 job searches again. Candidate SKU values are still checked in the editor.
 
 An access restriction stops the job, keeps unfinished rows in the Remaining
-Excel, and records a six-hour local cooldown under `traffic_state/`, keyed by
+Excel, and records a six-second local cooldown under `traffic_state/`, keyed by
 Chrome data directory and profile. Another Excel job for that same profile stops
 before changing the VPN or launching Chrome while the cooldown is active.
-Six hours is a conservative local pause, not a promise of Etsy unblocking access.
+Six seconds is only a local pause, not a promise of Etsy unblocking access.
+The job still stops on restriction; this does not automatically retry a blocked listing.
 After it expires, check Etsy manually in the same profile before resubmitting
 remaining rows. Login/CAPTCHA screens still require manual completion.
 

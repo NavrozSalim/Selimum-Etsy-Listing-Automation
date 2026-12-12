@@ -967,7 +967,7 @@ def etsy_access_restricted(driver: WebDriver) -> bool:
 def _restricted_error() -> EtsyAccessRestricted:
     return EtsyAccessRestricted(
         "Etsy says 'Access is temporarily restricted'. The bot stopped so it does not make this worse. "
-        "This profile is paused for six hours. After waiting, check Etsy manually before sending the Remaining file in a smaller batch."
+        "This profile is paused for six seconds. After waiting, check Etsy manually before sending the Remaining file in a smaller batch."
     )
 
 

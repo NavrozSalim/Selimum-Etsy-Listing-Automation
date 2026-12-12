@@ -26,7 +26,16 @@ class TrafficTests(unittest.TestCase):
             with self.assertRaises(EtsyAccessRestricted):
                 TrafficGuard(self.root, self.root / "profiles", "Default").ensure_allowed()
             TrafficGuard(self.root, self.root / "profiles", "Other").ensure_allowed()
-        with patch("etsy_traffic.time.time", return_value=21701):
+        with patch("etsy_traffic.time.time", return_value=107):
+            self.guard.ensure_allowed()
+
+    def test_existing_six_hour_state_uses_six_seconds(self):
+        self.guard.path.parent.mkdir()
+        self.guard.path.write_text('{"blocked_until": 21700}')
+        with patch("etsy_traffic.time.time", return_value=105):
+            with self.assertRaises(EtsyAccessRestricted):
+                self.guard.ensure_allowed()
+        with patch("etsy_traffic.time.time", return_value=107):
             self.guard.ensure_allowed()
 
     def test_corrupt_cooldown_fails_closed(self):
