@@ -111,7 +111,7 @@ class EtsyListingBot:
 
         # Fallback if redirect happened or direct link needs navigation
         if "listing-editor" not in self.driver.current_url:
-            self.driver.get("https://www.etsy.com/your/shops/me/listings")
+            self.driver.get("https://www.etsy.com/your/shops/me/tools/listings")
             time.sleep(3)
             # Click 'Add a listing' button
             try:

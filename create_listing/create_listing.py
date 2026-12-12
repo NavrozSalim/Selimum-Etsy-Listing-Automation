@@ -65,6 +65,7 @@ IP_CHECK_URL = "https://nordvpn.com/what-is-my-ip/"
 IPIFY_URL = "https://api.ipify.org"
 ETSY_SHOP_URL = "https://www.etsy.com/your/shops/me"
 ETSY_CREATE_URL = "https://www.etsy.com/your/shops/me/listing-editor/create"
+ETSY_LISTINGS_URL = "https://www.etsy.com/your/shops/me/tools/listings"
 IPV4_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b")
 URL_RE = re.compile(r"https?://[^\s|,]+")
 
@@ -1443,21 +1444,150 @@ def choose_standard_listing(driver: WebDriver) -> None:
         log.warning("Quick listing is still open. The standard editor was not selected.")
 
 
-def step_1_open_add_listing(driver: WebDriver) -> None:
-    log.info("Step 1: Opening the standard Etsy listing editor...")
-    driver.get(ETSY_CREATE_URL)
-    time.sleep(4)
-    wait_for_human_or_login(driver)
-    choose_standard_listing(driver)
+# Etsy's Add a listing button opens "Choose a listing method": Standard list or Quick list.
+# These helpers match whole visible texts, so the "Try quick list" banner inside the
+# standard editor is never mistaken for the Quick list option.
+_FIND_EXACT_TEXT_JS = """
+const norm = t => String(t || '').replace(/[^a-z0-9]/gi, '').toLowerCase();
+const wanted = arguments[0].map(norm);
+function visible(el) {
+    const r = el.getBoundingClientRect();
+    const s = getComputedStyle(el);
+    return r.width > 2 && r.height > 2 && s.visibility !== 'hidden' && s.display !== 'none';
+}
+let best = null, bestArea = 1e12;
+for (const el of document.querySelectorAll('button, a, [role="button"], h1, h2, h3, h4, div, span, p')) {
+    if (!visible(el)) continue;
+    const text = norm(el.innerText);
+    if (!text || !wanted.includes(text)) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width * r.height < bestArea) { best = el; bestArea = r.width * r.height; }
+}
+if (!best) return null;
+let target = best;
+for (let el = best, i = 0; el && i < 6; el = el.parentElement, i++) {
+    if (el.matches('button, a, [role="button"], [tabindex]')) { target = el; break; }
+}
+return target;
+"""
 
-    screen = listing_screen(driver)
-    if "listing-editor" not in (driver.current_url or "") or (screen.get("quick") and not screen.get("editor")):
-        driver.get("https://www.etsy.com/your/shops/me/listings")
-        time.sleep(3)
+_EDITOR_READY_JS = """
+const want = ['photovideo', 'itemdetails', 'pricingshipping'];
+const seen = new Set();
+for (const el of document.querySelectorAll('[role="tab"], button, a, li, span, div')) {
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) continue;
+    const text = (el.innerText || '').replace(/[^a-z0-9]/gi, '').toLowerCase();
+    if (want.includes(text)) seen.add(text);
+}
+return seen.size >= 2;
+"""
+
+
+def _click_exact_text(driver: WebDriver, texts: list[str], timeout: float = 10) -> bool:
+    """Clicks the button or card whose whole text is one of ``texts`` (case-insensitive)."""
+    from selenium.webdriver.common.action_chains import ActionChains
+
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            el = driver.execute_script(_FIND_EXACT_TEXT_JS, texts)
+        except Exception as exc:
+            if _browser_gone(exc):
+                raise
+            el = None
+        if el is not None:
+            try:
+                driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", el)
+                ActionChains(driver).move_to_element(el).pause(0.3).click().perform()
+            except Exception:
+                try:
+                    driver.execute_script("arguments[0].click();", el)
+                except Exception:
+                    time.sleep(0.5)
+                    continue
+            time.sleep(0.8)
+            return True
+        time.sleep(0.4)
+    return False
+
+
+def _wait_text(driver: WebDriver, text: str, timeout: float) -> bool:
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            if driver.execute_script(_FIND_EXACT_TEXT_JS, [text]) is not None:
+                return True
+        except Exception as exc:
+            if _browser_gone(exc):
+                raise
+        time.sleep(0.5)
+    return False
+
+
+def _standard_editor_open(driver: WebDriver, timeout: float) -> bool:
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            if driver.execute_script(_EDITOR_READY_JS):
+                return True
+        except Exception as exc:
+            if _browser_gone(exc):
+                raise
+        time.sleep(0.8)
+    return False
+
+
+def _save_step_debug(driver: WebDriver, name: str) -> None:
+    """Writes what Etsy is showing (screenshot and visible short texts) so a stuck step can be diagnosed."""
+    try:
+        texts = driver.execute_script(
+            """
+            const out = [];
+            for (const el of document.querySelectorAll('button, a, [role="button"], [role="tab"], h1, h2, h3')) {
+                const r = el.getBoundingClientRect();
+                const t = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+                if (r.width > 2 && r.height > 2 && t && t.length < 60) out.push(t);
+            }
+            return out.slice(0, 40);
+            """
+        )
+        log.warning("Step 1 debug. URL: %s. Visible buttons and headings: %s", driver.current_url, texts)
+    except Exception as exc:
+        log.warning("Step 1 debug could not read the page: %s", exc)
+    try:
+        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        path = OUTPUT_DIR / name
+        driver.save_screenshot(str(path))
+        log.warning("Saved a screenshot of what Etsy shows: %s", path)
+    except Exception:
+        pass
+
+
+def step_1_open_add_listing(driver: WebDriver) -> None:
+    """Listing manager -> Add a listing -> Standard list -> the standard editor (Photo & Video tab)."""
+    log.info("Step 1: Opening the standard Etsy listing editor...")
+    for attempt in range(1, 4):
+        driver.get(ETSY_LISTINGS_URL)
+        time.sleep(4)
         wait_for_human_or_login(driver)
-        click_matching_element(driver, ["Add a listing"], timeout=4)
-        time.sleep(2)
-        choose_standard_listing(driver)
+        if not _click_exact_text(driver, ["Add a listing"], timeout=15):
+            log.warning("The 'Add a listing' button was not found (try %s of 3).", attempt)
+            continue
+        if _wait_text(driver, "Choose a listing method", timeout=12):
+            if not _click_exact_text(driver, ["Standard list", "Standard listing"], timeout=8):
+                log.warning("The 'Standard list' option was not found (try %s of 3).", attempt)
+                continue
+            log.info("Chose Standard list.")
+        if _standard_editor_open(driver, timeout=25):
+            log.info("The standard listing editor is open.")
+            return
+        log.warning("The standard editor did not open (try %s of 3).", attempt)
+    _save_step_debug(driver, "step1_debug.png")
+    raise RuntimeError(
+        "Could not open Etsy's standard listing editor: the 'Add a listing' -> 'Standard list' path did not lead to the "
+        "Photo & Video tab. See output\\step1_debug.png and the log line 'Step 1 debug'."
+    )
 
 
 def step_2_fill_item_details(driver: WebDriver, row: ListingRow) -> None:
