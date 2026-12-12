@@ -54,6 +54,7 @@ sys.path.insert(0, str(ROOT))
 
 from core.tag_engine import generate_etsy_tags, validate_tags, format_tags_output
 import etsy_output
+from etsy_traffic import TrafficGuard, HumanCheckTimeout, EtsyAccessRestricted
 
 STORES_PATH = ROOT / "stores.json"
 LOG_PATH = BOT_DIR / "create_listing.log"
@@ -74,7 +75,6 @@ VPN_CONNECT_TIMEOUT = 45
 VPN_STATUS_POLL = 2
 IP_SETTLE_TIMEOUT = 60
 IP_SETTLE_POLL = 4
-ROW_DELAY = 3
 # Pacing between listings, so the bot works at a person's speed instead of hammering Etsy.
 # Seconds to wait after each listing (a random value in the range), and a longer break every few listings.
 # Override in stores.json: "pacing": {"row_delay": [25, 70], "break_every": 12, "break_seconds": [120, 300]}
@@ -205,6 +205,8 @@ def resolve_paths(cfg: dict) -> tuple[Path, Path, Path]:
 
     user_raw = (cfg.get("chrome_user_data_dir") or "").strip()
     user_data = Path(user_raw) if user_raw else Path.home() / "AppData" / "Local" / "Google" / "Chrome" / "User Data"
+    if not user_data.is_absolute():
+        user_data = ROOT / user_data
     if not user_data.is_dir():
         raise SystemExit("Chrome User Data folder not found. Set chrome_user_data_dir in stores.json")
 
@@ -672,14 +674,16 @@ def automation_user_data(user_data: Path, profile: str) -> Path:
     except OSError:
         is_default = os.path.normcase(str(user_data)) == os.path.normcase(str(default))
     if not is_default:
+        if not (user_data / profile).is_dir():
+            raise RuntimeError(f"Configured Chrome profile does not exist: {user_data / profile}. Open and sign into this profile manually first.")
         return user_data
 
+    target = DEBUG_USER_DATA / profile
+    if target.is_dir():
+        return DEBUG_USER_DATA
     source = user_data / profile
     if not source.is_dir():
-        log.warning("Chrome profile %s not found in %s. Using default target.", profile, user_data)
-        return DEBUG_USER_DATA
-
-    target = DEBUG_USER_DATA / profile
+        raise RuntimeError(f"Configured Chrome profile does not exist: {source}. Select an existing signed-in profile.")
     if not target.is_dir():
         log.info("Copying profile %s to %s for automation session...", profile, DEBUG_USER_DATA)
         DEBUG_USER_DATA.mkdir(parents=True, exist_ok=True)
@@ -935,14 +939,6 @@ def upload_photos(driver: WebDriver, paths: list[str]) -> bool:
 # -------------------------------------------------------------
 # Etsy Listing Form Automation: Steps 1 through 10
 # -------------------------------------------------------------
-class HumanCheckTimeout(RuntimeError):
-    """Etsy login or human check was still showing after SIGN_IN_TIMEOUT. The run stops; Chrome stays open."""
-
-
-class EtsyAccessRestricted(HumanCheckTimeout):
-    """Etsy answered "Access is temporarily restricted". The run stops at once: retrying only makes it last longer."""
-
-
 _RESTRICTED_JS = """
 const text = (document.body && document.body.innerText || '').slice(0, 3000);
 return /access is temporarily restricted|temporarily blocked|unusual activity/i.test(text);
@@ -951,7 +947,17 @@ return /access is temporarily restricted|temporarily blocked|unusual activity/i.
 
 def etsy_access_restricted(driver: WebDriver) -> bool:
     try:
-        return bool(driver.execute_script(_RESTRICTED_JS))
+        restricted = bool(driver.execute_script(_RESTRICTED_JS))
+        if restricted:
+            guard = getattr(driver, "etsy_traffic_guard", None)
+            if guard is not None:
+                try:
+                    guard.record_restriction()
+                except OSError as exc:
+                    raise EtsyAccessRestricted("Etsy restricted access; cooldown could not be saved. Stop jobs and review disk permissions.") from exc
+        return restricted
+    except EtsyAccessRestricted:
+        raise
     except Exception as exc:
         if _browser_gone(exc):
             raise
@@ -961,7 +967,7 @@ def etsy_access_restricted(driver: WebDriver) -> bool:
 def _restricted_error() -> EtsyAccessRestricted:
     return EtsyAccessRestricted(
         "Etsy says 'Access is temporarily restricted'. The bot stopped so it does not make this worse. "
-        "Wait a few hours, then send the Remaining file again, in smaller batches."
+        "This profile is paused for six hours. After waiting, check Etsy manually before sending the Remaining file in a smaller batch."
     )
 
 
@@ -971,14 +977,18 @@ def pacing_settings(cfg: dict) -> dict:
     def pair(key: str, default: tuple) -> tuple:
         value = custom.get(key)
         try:
+            if not isinstance(value, (list, tuple)) or len(value) != 2:
+                return default
             low, high = float(value[0]), float(value[1])
+            if not all(math.isfinite(x) and x >= 0 for x in (low, high)):
+                return default
             return (min(low, high), max(low, high))
         except (TypeError, ValueError, IndexError, KeyError):
             return default
 
     try:
         every = int(custom.get("break_every", BREAK_EVERY))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         every = BREAK_EVERY
     return {"row": pair("row_delay", ROW_PAUSE), "every": every, "break": pair("break_seconds", BREAK_PAUSE)}
 
@@ -1043,6 +1053,24 @@ def wait_for_human_or_login(driver: WebDriver, timeout: int = SIGN_IN_TIMEOUT) -
             warned = True
         time.sleep(3)
     raise HumanCheckTimeout(f"Etsy login or human check was not finished within {timeout // 60} minutes")
+
+
+
+def pace_etsy_navigation(driver: WebDriver) -> None:
+    wait_for_human_or_login(driver)
+    guard = getattr(driver, "etsy_traffic_guard", None)
+    if guard is not None:
+        guard.before_navigation()
+
+
+def navigate_etsy(driver: WebDriver, url: str, *, reuse: bool = False) -> bool:
+    wait_for_human_or_login(driver)
+    if reuse and (driver.current_url or "").rstrip("/") == url.rstrip("/"):
+        return False
+    pace_etsy_navigation(driver)
+    driver.get(url)
+    wait_for_human_or_login(driver)
+    return True
 
 
 def click_listing_tab(driver: WebDriver, tab_name: str) -> bool:
@@ -1502,7 +1530,7 @@ def choose_standard_listing(driver: WebDriver) -> None:
         )
         if not clicked:
             log.warning("Standard listing button was not found. Opening the standard editor again.")
-            driver.get(ETSY_CREATE_URL)
+            navigate_etsy(driver, ETSY_CREATE_URL)
         time.sleep(3)
         wait_for_human_or_login(driver)
     screen = listing_screen(driver)
@@ -1636,7 +1664,7 @@ def step_1_open_add_listing(driver: WebDriver) -> None:
     for attempt in range(1, 4):
         # Already on the listing manager (Etsy returns there after a listing): no need to load it again.
         if attempt > 1 or "/tools/listings" not in (driver.current_url or ""):
-            driver.get(ETSY_LISTINGS_URL)
+            navigate_etsy(driver, ETSY_LISTINGS_URL, reuse=True)
             time.sleep(4)
         wait_for_human_or_login(driver)
         if not _click_exact_text(driver, ["Add a listing"], timeout=15):
@@ -2575,6 +2603,7 @@ def step_10_finalize_and_publish(driver: WebDriver, row: ListingRow) -> str:
     start_url = driver.current_url
 
     for attempt in range(1, 4):
+        wait_for_human_or_login(driver)
         if not _click_footer_button(driver, label):
             raise RuntimeError(f"'{label}' button not found on the listing editor.")
         time.sleep(1.5)
@@ -2651,6 +2680,7 @@ def _wait_for_save(driver: WebDriver, start_url: str, timeout: float = 15) -> st
     deadline = time.time() + timeout
     while time.time() < deadline:
         time.sleep(1)
+        wait_for_human_or_login(driver)
         try:
             url = driver.current_url
             if url != start_url and "/create" not in url:
@@ -2689,15 +2719,25 @@ def fix_blocking_fields(driver: WebDriver, row: ListingRow, fields: list[str]) -
 
 def create_etsy_listing(driver: WebDriver, row: ListingRow) -> str:
     """Executes the full 10-step sequence for a single listing."""
+    wait_for_human_or_login(driver)
     step_1_open_add_listing(driver)
+    wait_for_human_or_login(driver)
     step_2_fill_item_details(driver, row)
+    wait_for_human_or_login(driver)
     step_3_fill_attributes_and_tags(driver, row)
+    wait_for_human_or_login(driver)
     step_4_fill_price_and_inventory(driver, row)
+    wait_for_human_or_login(driver)
     step_5_fill_shipping_and_returns(driver, row)
+    wait_for_human_or_login(driver)
     step_6_fill_returns_policy(driver, row)
+    wait_for_human_or_login(driver)
     step_7_fill_how_its_made(driver, row)
+    wait_for_human_or_login(driver)
     step_8_legal_and_compliance(driver, row)
+    wait_for_human_or_login(driver)
     step_9_fill_settings(driver, row)
+    wait_for_human_or_login(driver)
     res = step_10_finalize_and_publish(driver, row)
     return res
 
@@ -2730,6 +2770,8 @@ def process_store(
     vpn_account = (store_info.get("vpn") or store_name).strip()
     port = int(cfg.get("debug_port") or 9222)
     pacing = pacing_settings(cfg)
+    guard = TrafficGuard(ROOT, user_data, profile)
+    guard.ensure_allowed()
     driver: Optional[WebDriver] = None
     chrome_proc: Optional[subprocess.Popen] = None
     keep_chrome_open = False
@@ -2750,6 +2792,7 @@ def process_store(
         profile_dir = automation_user_data(user_data, profile)
         chrome_proc = start_chrome(chrome, profile_dir, profile, port)
         driver = connect_selenium(port)
+        driver.etsy_traffic_guard = guard
 
         if check_ip:
             ok, shown = wait_for_expected_ip(driver, expected_ip) if expected_ip else (False, read_ip(driver))
@@ -2768,6 +2811,7 @@ def process_store(
             except HumanCheckTimeout:
                 raise
             except Exception as exc:
+                wait_for_human_or_login(driver)
                 log.exception("Failed row %d (%s): %s", row.row_number, row.sku, exc)
                 screenshot(driver, f"fail_{row.sku}")
                 dump_form(driver, row.sku)

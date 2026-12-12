@@ -11,3 +11,5 @@ __pycache__/
 *.jpg
 *.jpeg
 run_output.txt
+
+traffic_state/

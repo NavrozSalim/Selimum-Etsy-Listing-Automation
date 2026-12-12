@@ -29,7 +29,6 @@ EDIT_URL = "https://www.etsy.com/your/shops/me/listing-editor/edit/{}"
 STATES = ("active", "draft", "sold_out", "inactive", "expired")
 MAX_CANDIDATES = 8
 EDITOR_TIMEOUT = 25
-ROW_DELAY = 3
 
 _SEARCH_BOX_JS = """
 function visible(el) {
@@ -99,7 +98,7 @@ def _wait_input(driver: WebDriver, word: str, timeout: float = 8) -> Optional[We
 
 
 def _search_state(driver: WebDriver, state: str, sku: str) -> list[str]:
-    driver.get(f"{LISTINGS_URL}/state:{state}")
+    cl.navigate_etsy(driver, f"{LISTINGS_URL}/state:{state}", reuse=True)
     time.sleep(3)
     cl.wait_for_human_or_login(driver)
     box = None
@@ -111,6 +110,7 @@ def _search_state(driver: WebDriver, state: str, sku: str) -> list[str]:
     if box is None:
         raise RuntimeError("Could not find the Shop Manager listing search box")
     cl.set_input_value(driver, box, sku)
+    cl.pace_etsy_navigation(driver)
     box.send_keys(Keys.ENTER)
     time.sleep(3)
     cl.wait_for_human_or_login(driver)
@@ -121,7 +121,7 @@ def _search_state(driver: WebDriver, state: str, sku: str) -> list[str]:
 
 
 def _open_editor(driver: WebDriver, listing_id: str) -> None:
-    driver.get(EDIT_URL.format(listing_id))
+    cl.navigate_etsy(driver, EDIT_URL.format(listing_id))
     time.sleep(3)
     cl.wait_for_human_or_login(driver)
     deadline = time.time() + EDITOR_TIMEOUT
@@ -151,6 +151,11 @@ def _editor_sku(driver: WebDriver) -> Optional[str]:
 
 def open_listing_by_sku(driver: WebDriver, sku: str) -> str:
     """Opens the existing listing whose SKU box equals sku. Returns the Shop Manager state it was found in."""
+    cl.wait_for_human_or_login(driver)
+    guard = getattr(driver, "etsy_traffic_guard", None)
+    key = sku.strip().lower()
+    if guard is not None and guard.missing_skus.get(key, 0) > time.monotonic():
+        raise RuntimeError(f"No listing with SKU {sku} found (cached for 10 minutes in this session)")
     seen: set[str] = set()
     no_sku_box = 0
     for state in STATES:
@@ -174,6 +179,8 @@ def open_listing_by_sku(driver: WebDriver, sku: str) -> str:
         raise RuntimeError(
             f"No listing with SKU {sku} found. {no_sku_box} matching listing(s) had no single SKU box (variations?)."
         )
+    if guard is not None:
+        guard.missing_skus[key] = time.monotonic() + 600
     raise RuntimeError(f"No listing with SKU {sku} found")
 
 
@@ -196,6 +203,7 @@ def _no_unsaved_changes(driver: WebDriver) -> bool:
 
 def save_listing(driver: WebDriver, state: str) -> str:
     """Saves the edit. A draft stays a draft; any other listing is published so the live listing changes."""
+    cl.wait_for_human_or_login(driver)
     driver.execute_script("window.scrollTo(0, 0);")
     time.sleep(1)
     cl.dismiss_discard_modal(driver)
@@ -258,7 +266,11 @@ def update_sku(driver: WebDriver, sku: str, new_sku: str, upc: str) -> str:
         if not cl.set_input_value(driver, upc_box, upc):
             raise RuntimeError(f"Etsy did not keep the new UPC ({upc})")
         cl.log.info("Set UPC: %s", upc)
-    return save_listing(driver, state)
+    result = save_listing(driver, state)
+    guard = getattr(driver, "etsy_traffic_guard", None)
+    if guard is not None:
+        guard.missing_skus.pop(new_sku.strip().lower(), None)
+    return result
 
 
 def run_job(args, excel_path: Path, rows: list, apply_row: Callable, folder: Path) -> int:
@@ -344,6 +356,9 @@ def run_store_rows(
     expected_ip = (store_info.get("ip") or "").strip()
     vpn_account = (store_info.get("vpn") or store_name).strip()
     port = int(cfg.get("debug_port") or 9222)
+    pacing = cl.pacing_settings(cfg)
+    guard = cl.TrafficGuard(cl.ROOT, user_data, profile)
+    guard.ensure_allowed()
     driver: Optional[WebDriver] = None
     chrome_proc: Optional[subprocess.Popen] = None
     keep_chrome_open = False
@@ -364,6 +379,7 @@ def run_store_rows(
         profile_dir = cl.automation_user_data(user_data, profile)
         chrome_proc = cl.start_chrome(chrome, profile_dir, profile, port)
         driver = cl.connect_selenium(port)
+        driver.etsy_traffic_guard = guard
 
         if check_ip:
             ok, shown = cl.wait_for_expected_ip(driver, expected_ip) if expected_ip else (False, cl.read_ip(driver))
@@ -373,10 +389,9 @@ def run_store_rows(
                 cl.mark(rows, "FAILED", msg)
                 return
 
-        for idx, row in enumerate(rows, start=1):
-            if row.status:
-                continue
-            cl.log.info("--- Store %s | Row %d/%d | SKU: %s ---", store_name, idx, len(rows), row.sku)
+        pending = [row for row in rows if not row.status]
+        for idx, row in enumerate(pending, start=1):
+            cl.log.info("--- Store %s | Row %d/%d | SKU: %s ---", store_name, idx, len(pending), row.sku)
             try:
                 row.detail = apply_row(driver, row) or "Updated"
                 row.status = "OK"
@@ -384,13 +399,14 @@ def run_store_rows(
             except cl.HumanCheckTimeout:
                 raise
             except Exception as exc:
+                cl.wait_for_human_or_login(driver)
                 cl.log.error("FAIL %s: %s", row.sku, exc)
                 cl.screenshot(driver, f"fail_{row.sku}")
                 row.status = "FAILED"
                 row.detail = str(exc)
             if on_progress:
                 on_progress()
-            time.sleep(ROW_DELAY)
+            cl.human_row_pause(idx, len(pending), pacing)
 
     except cl.HumanCheckTimeout:
         keep_chrome_open = True

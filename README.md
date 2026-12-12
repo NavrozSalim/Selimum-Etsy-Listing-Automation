@@ -16,7 +16,7 @@ Built specifically for high-volume Etsy sellers managing multiple stores with de
 2. **Persistent Chrome Profile Isolation**:
    - Uses your real Chrome browser profiles (`Profile 15`, `Profile 17`, etc.) via remote debugging (`--remote-debugging-port=9222`).
    - Keeps your Etsy cookies, login sessions, and 2FA permanently saved so you never get repeatedly challenged.
-   - Completely circumvents Cloudflare / bot detection.
+   - Persistent profiles keep session state; they do not guarantee Etsy access or remove an existing restriction.
 
 3. **Complete 10-Step Etsy Listing Automation**:
    - **Step 1: Add a Listing** (Opens Shop Manager -> Listing Editor)
@@ -170,3 +170,37 @@ python create_listing/create_listing.py --publish
 python gui.py
 ```
 Provides visual store configuration, live proxy latency testing, Excel importing, progress bar, and instant SEO tag generator.
+
+
+## Excel bot traffic controls
+
+The `create_listing`, `price_stock`, and `sku_replace` Excel jobs share pacing:
+25–70 seconds between rows, plus a 120–300 second break every 12 rows.
+Configure the existing `pacing` object in `stores.json`:
+
+```json
+"pacing": {"row_delay": [25, 70], "break_every": 12, "break_seconds": [120, 300]}
+```
+
+Explicit Etsy page loads and SKU search submissions are spaced 8–15 seconds
+apart. An already open listing-manager URL is reused. Fully unsuccessful SKU
+searches are cached for ten minutes in the current browser session only; a new
+job searches again. Candidate SKU values are still checked in the editor.
+
+An access restriction stops the job, keeps unfinished rows in the Remaining
+Excel, and records a six-hour local cooldown under `traffic_state/`, keyed by
+Chrome data directory and profile. Another Excel job for that same profile stops
+before changing the VPN or launching Chrome while the cooldown is active.
+Six hours is a conservative local pause, not a promise of Etsy unblocking access.
+After it expires, check Etsy manually in the same profile before resubmitting
+remaining rows. Login/CAPTCHA screens still require manual completion.
+
+The existing automation profile is reused. A missing configured profile now
+produces an error instead of silently creating a fresh Chrome session. Relative
+Chrome data paths are resolved from this bot folder. Keep the automation profile
+and `traffic_state/` between jobs. VPN settings are unchanged.
+
+These controls apply to the three Excel scripts used by Listing Runner. The
+separate legacy GUI/CLI engine has not been migrated to these controls.
+
+Offline regression checks: `python -m unittest discover -s tests -v`.
