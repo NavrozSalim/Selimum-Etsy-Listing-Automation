@@ -7,7 +7,6 @@ Finds an existing listing by its SKU in Shop Manager, opens it in the standard l
 from __future__ import annotations
 
 import re
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -355,53 +354,38 @@ def run_store_rows(
     profile = store_info["chrome_profile"]
     expected_ip = (store_info.get("ip") or "").strip()
     vpn_account = (store_info.get("vpn") or store_name).strip()
-    port = int(cfg.get("debug_port") or 9222)
     pacing = cl.pacing_settings(cfg)
     guard = cl.TrafficGuard(cl.ROOT, user_data, profile)
     guard.ensure_allowed()
     driver: Optional[WebDriver] = None
-    chrome_proc: Optional[subprocess.Popen] = None
     keep_chrome_open = False
 
     cl.log.info("=" * 65)
     cl.log.info("Store: %s | Chrome: %s | VPN: %s | IP: %s", store_name, profile, vpn_account, expected_ip or "(none)")
     cl.log.info("=" * 65)
 
-    if use_vpn:
-        cl.disconnect_all_vpns(vpncmd, cfg)
-        time.sleep(2)
-        if not cl.connect_store_vpn(vpncmd, vpn_account) or not cl.wait_for_vpn(vpncmd, vpn_account):
-            cl.mark(rows, "FAILED", f"VPN {vpn_account} did not connect")
-            return
-
     try:
-        cl.close_chrome(port)
-        profile_dir = cl.automation_user_data(user_data, profile)
-        chrome_proc = cl.start_chrome(chrome, profile_dir, profile, port)
-        driver = cl.connect_selenium(port)
-        driver.etsy_traffic_guard = guard
-
-        if check_ip:
-            ok, shown = cl.wait_for_expected_ip(driver, expected_ip) if expected_ip else (False, cl.read_ip(driver))
-            if expected_ip and not ok:
-                msg = f"IP mismatch: expected {expected_ip}, detected {shown or 'unknown'}"
-                cl.log.error("%s: %s", store_name, msg)
-                cl.mark(rows, "FAILED", msg)
-                return
+        driver, why = cl.open_store(cfg, user_data, vpncmd, store_info, guard, use_vpn=use_vpn, check_ip=check_ip)
+        if driver is None:
+            cl.log.error("%s: %s", store_name, why)
+            cl.mark(rows, "FAILED", why)
+            return
 
         pending = [row for row in rows if not row.status]
         for idx, row in enumerate(pending, start=1):
             cl.log.info("--- Store %s | Row %d/%d | SKU: %s ---", store_name, idx, len(pending), row.sku)
             try:
+                cl.wait_if_closed(driver)
                 row.detail = apply_row(driver, row) or "Updated"
                 row.status = "OK"
                 cl.log.info("OK %s: %s", row.sku, row.detail)
             except cl.HumanCheckTimeout:
                 raise
             except Exception as exc:
-                cl.wait_for_human_or_login(driver)
+                if cl.chrome_tabs(int(cfg.get("debug_port") or 9222)):  # when the user closed Chrome, only this row fails
+                    cl.wait_for_human_or_login(driver)
+                    cl.screenshot(driver, f"fail_{row.sku}")
                 cl.log.error("FAIL %s: %s", row.sku, exc)
-                cl.screenshot(driver, f"fail_{row.sku}")
                 row.status = "FAILED"
                 row.detail = str(exc)
             if on_progress:
@@ -412,17 +396,12 @@ def run_store_rows(
         keep_chrome_open = True
         raise
     except Exception as exc:
-        cl.log.exception("Chrome launch failed for %s", store_name)
-        cl.mark(rows, "FAILED", f"Chrome launch failed: {exc}")
+        cl.log.exception("Stopped store %s", store_name)
+        cl.mark(rows, "FAILED", f"Stopped: {exc}")
     finally:
         if keep_chrome_open:
-            cl.log.error("Chrome was left open on the Etsy check. Finish it there, then send the remain-to-update file again.")
+            if driver is not None:
+                cl.let_go(driver)
+            cl.log.error("Chrome was left open on the Etsy page. Look at it there, then send the remain-to-update file again.")
         else:
-            try:
-                if driver:
-                    driver.quit()
-            except Exception:
-                pass
-            cl.close_chrome(port, chrome_proc)
-            if use_vpn:
-                cl.disconnect_all_vpns(vpncmd, cfg)
+            cl.close_store(cfg, vpncmd, driver, use_vpn=use_vpn)

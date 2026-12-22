@@ -63,8 +63,8 @@ FAILURES_DIR = OUTPUT_DIR / "failures"
 PHOTO_DIR = OUTPUT_DIR / "photos"
 DEFAULT_EXCEL = BOT_DIR / "Create.xlsx"
 
-IP_CHECK_URL = "https://nordvpn.com/what-is-my-ip/"
-IPIFY_URL = "https://api.ipify.org"
+IP_URLS = ("https://api.ipify.org", "https://checkip.amazonaws.com")
+ETSY_HOME = "https://www.etsy.com/"
 ETSY_SHOP_URL = "https://www.etsy.com/your/shops/me"
 ETSY_CREATE_URL = "https://www.etsy.com/your/shops/me/listing-editor/create"
 ETSY_LISTINGS_URL = "https://www.etsy.com/your/shops/me/tools/listings"
@@ -82,7 +82,8 @@ ROW_PAUSE = (25, 70)
 BREAK_EVERY = 12
 BREAK_PAUSE = (120, 300)
 CHROME_CONNECT_TIMEOUT = 35
-SIGN_IN_TIMEOUT = 300
+USER_WAIT_MINUTES = 120  # how long the bot waits for you to open the account, or to finish a sign-in or human check
+LOOK_EVERY = 20  # seconds between two looks at the page you have open
 MAX_PHOTOS = 10
 
 HEADER_MAP = {
@@ -603,21 +604,39 @@ def release_run_lock() -> None:
         pass
 
 
-def close_chrome(port: int, proc: Optional[subprocess.Popen] = None) -> None:
-    """Stop the automation Chrome only. Never taskkill every chrome.exe on the PC."""
-    if proc is not None and proc.poll() is None:
-        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, text=True, shell=False)
-        time.sleep(1)
-    script = (
-        "Get-CimInstance Win32_Process | "
-        "Where-Object { ($_.Name -eq 'chrome.exe' -or $_.Name -eq 'chromedriver.exe') -and "
-        "$_.CommandLine -and ($_.CommandLine -like '*remote-debugging-port="
-        + str(port)
-        + "*' -or $_.CommandLine -like '*chrome_debug_data*') } | "
-        "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+def close_chrome(port: int) -> None:
+    """Close only the Chrome opened for the bots. The user's normal Chrome is never touched."""
+    find = (
+        "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | Where-Object { "
+        "$_.CommandLine -and $_.CommandLine -notlike '*--type=*' -and "
+        f"($_.CommandLine -like '*--remote-debugging-port={port} *' -or $_.CommandLine -like '*chrome_debug_data*') }} | "
+        "ForEach-Object { $_.ProcessId }"
     )
-    subprocess.run(["powershell", "-NoProfile", "-Command", script], capture_output=True, text=True, shell=False)
-    time.sleep(1)
+    for force in ([], ["/F", "/T"]):  # ask it to close first, so Chrome saves its logins
+        try:
+            out = subprocess.run(["powershell", "-NoProfile", "-Command", find], capture_output=True, text=True, timeout=60).stdout
+        except Exception as exc:
+            log.warning("Could not look for the bot's Chrome: %s", exc)
+            return
+        pids = [pid for pid in (out or "").split() if pid.isdigit()]
+        if not pids:
+            return
+        for pid in pids:
+            subprocess.run(["taskkill", *force, "/PID", pid], capture_output=True, text=True, shell=False)
+        for _ in range(5):
+            time.sleep(1)
+            if not chrome_tabs(port):
+                break
+
+
+def chrome_tabs(port: int) -> list[dict]:
+    """Open pages of the bot's Chrome (address and title only). Empty when that Chrome is not open."""
+    try:
+        resp = requests.get(f"http://127.0.0.1:{port}/json/list", timeout=2)
+        data = resp.json() if resp.ok else []
+        return [tab for tab in data if tab.get("type") in (None, "page")] if isinstance(data, list) else []
+    except Exception:
+        return []
 
 
 def _disable_driver_retries(driver: WebDriver) -> None:
@@ -666,14 +685,23 @@ def _ignore_profile_junk(_directory: str, names: list[str]) -> list[str]:
     return [name for name in names if name in _SKIP_PROFILE_DIRS]
 
 
-def automation_user_data(user_data: Path, profile: str) -> Path:
-    """Prepares isolated copy of profile to enable remote-debugging on Chrome 153+."""
+def bot_user_data(user_data: Path) -> Path:
+    """The Chrome data folder the bots can work in.
+
+    Chrome does not let any tool control the normal User Data folder (since version 136), so the bots have their
+    own folder with its own logins. Sign in to each store there once.
+    """
     default = Path.home() / "AppData" / "Local" / "Google" / "Chrome" / "User Data"
     try:
         is_default = user_data.resolve().samefile(default)
     except OSError:
         is_default = os.path.normcase(str(user_data)) == os.path.normcase(str(default))
-    if not is_default:
+    return DEBUG_USER_DATA if is_default else user_data
+
+
+def automation_user_data(user_data: Path, profile: str) -> Path:
+    """The bots' Chrome folder, with this store's profile in it (copied once, then kept)."""
+    if bot_user_data(user_data) == user_data:
         if not (user_data / profile).is_dir():
             raise RuntimeError(f"Configured Chrome profile does not exist: {user_data / profile}. Open and sign into this profile manually first.")
         return user_data
@@ -687,7 +715,10 @@ def automation_user_data(user_data: Path, profile: str) -> Path:
     if not target.is_dir():
         log.info("Copying profile %s to %s for automation session...", profile, DEBUG_USER_DATA)
         DEBUG_USER_DATA.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(source, target, ignore=_ignore_profile_junk, dirs_exist_ok=True)
+        try:
+            shutil.copytree(source, target, ignore=_ignore_profile_junk, dirs_exist_ok=True)
+        except shutil.Error:
+            log.info("Some files of %s are in use by the normal Chrome and were not copied.", profile)
         for root_file in user_data.glob("Local State*"):
             try:
                 shutil.copy2(root_file, DEBUG_USER_DATA / root_file.name)
@@ -696,27 +727,14 @@ def automation_user_data(user_data: Path, profile: str) -> Path:
     return DEBUG_USER_DATA
 
 
-def start_chrome(chrome: Path, user_data: Path, profile: str, port: int) -> subprocess.Popen:
-    args = [
-        str(chrome),
-        f"--remote-debugging-port={port}",
-        "--remote-allow-origins=*",
-        "--disable-features=DevToolsDebuggingRestrictions",
-        f"--user-data-dir={user_data}",
-        f"--profile-directory={profile}",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--disable-session-crashed-bubble",
-        "--hide-crash-restore-bubble",
-        IP_CHECK_URL,
-    ]
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    err_path = OUTPUT_DIR / "chrome_stderr.log"
-    err_file = err_path.open("w", encoding="utf-8", errors="replace")
-    log.info("Launching Chrome %s from %s (port %s)", profile, user_data, port)
-    proc = subprocess.Popen(args, stdout=err_file, stderr=subprocess.STDOUT)
-    proc.stderr_log = err_file  # type: ignore[attr-defined]
-    return proc
+def profile_name(folder: Path, profile: str) -> str:
+    """The name Chrome shows for a profile folder, such as "MMS" (Profile 18)."""
+    try:
+        state = json.loads((folder / "Local State").read_text(encoding="utf-8"))
+        name = str(state["profile"]["info_cache"][profile]["name"]).strip()
+    except Exception:
+        name = ""
+    return f'"{name}" ({profile})' if name else profile
 
 
 def wait_for_debug_port(port: int) -> None:
@@ -727,7 +745,7 @@ def wait_for_debug_port(port: int) -> None:
         try:
             resp = requests.get(url, timeout=2)
             if resp.ok and "webSocketDebuggerUrl" in resp.text:
-                log.info("Chrome debug port %s is open", port)
+                log.debug("Chrome debug port %s is open", port)
                 return
             last = f"HTTP {resp.status_code}"
         except Exception as exc:
@@ -756,7 +774,7 @@ def connect_selenium(port: int) -> WebDriver:
     except Exception:
         browser = ""
     driver_path = local_chromedriver(browser)
-    log.info("Attaching Selenium with ChromeDriver %s", driver_path.parent.name)
+    log.debug("Attaching Selenium with ChromeDriver %s", driver_path.parent.name)
     options = Options()
     options.add_experimental_option("debuggerAddress", f"127.0.0.1:{port}")
     service = Service(executable_path=str(driver_path))
@@ -774,11 +792,11 @@ def connect_selenium(port: int) -> WebDriver:
     if worker.is_alive():
         service.stop()
         raise RuntimeError(
-            "Attaching Selenium timed out. Close the automation Chrome window and run the script again."
+            "Attaching Selenium timed out."
         )
     if "error" in holder:
         raise RuntimeError(f"Could not attach Selenium to Chrome on port {port}: {holder['error']}") from holder["error"]
-    log.info("Selenium attached successfully.")
+    log.debug("Selenium attached successfully.")
     _disable_driver_retries(holder["driver"])
     return holder["driver"]
 
@@ -843,49 +861,29 @@ def dump_form(driver: WebDriver, name: str) -> None:
     log.info("Saved form snapshot: %s", dest.name)
 
 
-def read_ip(driver: WebDriver) -> str:
-    # 1. Fast check with lightweight ipify API
-    try:
-        driver.get(IPIFY_URL)
-        time.sleep(1.5)
-        text = driver.find_element(By.TAG_NAME, "body").text
-        m = IPV4_RE.search(text)
-        if m:
-            return m.group(1)
-    except Exception:
-        pass
-
-    # 2. NordVPN what is my ip
-    try:
-        driver.get(IP_CHECK_URL)
-        time.sleep(3)
-        for css in ("p.heading-xl", "p[data-hk]", "[class*='heading-xl']"):
-            found = driver.find_elements(By.CSS_SELECTOR, css)
+def read_ip() -> str:
+    """The laptop's internet address. The VPN covers the whole laptop, so Chrome has the same one."""
+    for url in IP_URLS:
+        try:
+            found = IPV4_RE.search(requests.get(url, timeout=8).text)
             if found:
-                m = IPV4_RE.search(found[0].text)
-                if m:
-                    return m.group(1)
-        m = IPV4_RE.search(driver.find_element(By.TAG_NAME, "body").text)
-        if m:
-            return m.group(1)
-    except Exception:
-        pass
+                return found.group(1)
+        except Exception as exc:
+            log.debug("IP check %s failed: %s", url, exc)
     return ""
 
 
-def wait_for_expected_ip(driver: WebDriver, expected: str) -> tuple[bool, str]:
-    shown = ""
+def wait_for_expected_ip(expected: str) -> tuple[bool, str]:
     deadline = time.time() + IP_SETTLE_TIMEOUT
     while True:
-        shown = read_ip(driver)
-        if expected and shown == expected:
+        shown = read_ip()
+        if shown == expected:
             log.info("Store IP verified: %s", shown)
             return True, shown
         if time.time() >= deadline:
-            break
+            return False, shown
         log.info("Current IP: %s, waiting for assigned IP %s ...", shown or "(unknown)", expected)
         time.sleep(IP_SETTLE_POLL)
-    return False, shown
 
 
 # -------------------------------------------------------------
@@ -1034,26 +1032,280 @@ def human_check_showing(driver: WebDriver) -> bool:
         return False
 
 
-def wait_for_human_or_login(driver: WebDriver, timeout: int = SIGN_IN_TIMEOUT) -> bool:
-    """Pauses while Etsy shows a login or human check. Chrome and its tabs stay open the whole time."""
-    start = time.time()
-    warned = False
-    while time.time() - start < timeout:
+def wait_for_human_or_login(driver: WebDriver) -> bool:
+    """Stops at once on a restriction. On a sign-in or human check, hands Chrome to the user and waits for them."""
+    for look in range(4):  # some checks go away by themselves within seconds
         if etsy_access_restricted(driver):
             raise _restricted_error()
         if not human_check_showing(driver):
-            if warned:
-                log.info("Etsy check is gone. Continuing.")
             return True
-        if not warned:
-            log.warning(
-                "Etsy login or human check is showing. Finish it in the open Chrome window. Waiting up to %s minutes...",
-                timeout // 60,
-            )
-            warned = True
-        time.sleep(3)
-    raise HumanCheckTimeout(f"Etsy login or human check was not finished within {timeout // 60} minutes")
+        if look < 3:
+            time.sleep(3)
+    wait_for_user(driver, "Etsy shows a sign-in page or a human check")
+    return True
 
+
+# -------------------------------------------------------------
+# The user opens Chrome and the account, the bot takes over
+# -------------------------------------------------------------
+_store: dict[str, Any] = {}  # the store being worked on: port, name, profile, folder, ip, guard, and the tabs checked so far
+
+
+def let_go(driver: WebDriver) -> None:
+    """End the automation but keep Chrome and its tabs open for the user.
+
+    driver.quit() is not used: it closes this Chrome too. Ending the ChromeDriver process only cuts the connection.
+    """
+    process = getattr(getattr(driver, "service", None), "process", None)
+    try:
+        if process is not None and process.poll() is None:
+            process.kill()
+            process.wait(10)
+    except Exception as exc:
+        log.debug("ChromeDriver did not stop: %s", exc)
+
+
+def take_back(driver: WebDriver, tab: dict) -> None:
+    """Attach to the Chrome the user has open, on this tab. The same driver object is reused, so a running row goes on."""
+    fresh = connect_selenium(_store["port"])
+    driver.__dict__.clear()
+    driver.__dict__.update(fresh.__dict__)
+    driver.etsy_traffic_guard = _store["guard"]
+    tab_id, url = str(tab.get("id") or ""), str(tab.get("url") or "")
+    for handle in sorted(driver.window_handles, key=lambda one: not (tab_id and one.endswith(tab_id))):
+        driver.switch_to.window(handle)
+        if (tab_id and handle.endswith(tab_id)) or driver.current_url == url:
+            return
+    raise RuntimeError("The Etsy tab could not be selected")
+
+
+def tab_profile(driver: WebDriver) -> str:
+    """Profile folder of the tab ("Profile 18"), read from chrome://version. Empty when it cannot be read."""
+    pattern = re.escape(str(_store["folder"])) + r"[\\/]+([^\\/\r\n]+)"
+    try:
+        driver.get("chrome://version")
+        for _ in range(5):
+            time.sleep(1)
+            found = re.search(pattern, driver.find_element(By.TAG_NAME, "body").text, re.I)
+            if found:
+                return found.group(1).strip()
+    except Exception as exc:
+        log.debug("chrome://version could not be read: %s", exc)
+    return ""
+
+
+def enter_pressed() -> bool:
+    """Enter pressed in the bot's own window since the last call."""
+    try:
+        import msvcrt
+
+        hit = False
+        while msvcrt.kbhit():
+            hit = msvcrt.getwch() in "\r\n" or hit
+        return hit
+    except Exception:
+        return False
+
+
+def _may_be_open(tab: dict, account_page: bool) -> bool:
+    """Worth a look: an Etsy tab that is not on a sign-in or human check page."""
+    url, title = str(tab.get("url") or "").lower(), str(tab.get("title") or "").lower()
+    if not url.startswith(ETSY_HOME) or "signin" in url or "login" in url:
+        return False
+    if any(word in title for word in ("captcha", "are you human", "security check", "just a moment")):
+        return False
+    return "/your/" in url or not account_page
+
+
+def page_open(driver: WebDriver) -> bool:
+    """A normal Etsy page. A restriction page stops the job at once."""
+    if not (driver.current_url or "").startswith(ETSY_HOME):
+        return False
+    if etsy_access_restricted(driver):
+        raise _restricted_error()
+    return bool(driver.find_element(By.TAG_NAME, "body").text.strip()) and not human_check_showing(driver)
+
+
+def tell_user(why: str) -> None:
+    if why:
+        log.warning("THE BOT NEEDS YOU: %s.", why)
+        log.warning("Finish it yourself in the same Chrome window, until your Etsy page is open: %s", ETSY_LISTINGS_URL)
+    else:
+        log.warning("WAITING FOR YOU TO OPEN THE ACCOUNT OF STORE %s.", _store["name"])
+        log.warning('1. Open Chrome with the "Etsy Chrome" shortcut (open_chrome.bat). Your normal Chrome cannot be used.')
+        log.warning(
+            "2. Pick the profile %s and check the IP%s.",
+            profile_name(_store["folder"], _store["profile"]), f": it should be {_store['ip']}" if _store["ip"] else "",
+        )
+        log.warning("3. Open your Etsy listings page: %s", ETSY_LISTINGS_URL)
+    log.warning("The bot goes on by itself when it sees that page. If it does not, press Enter in this window.")
+    print("\a", end="", flush=True)
+
+
+def wait_for_user(driver: WebDriver, why: str = "") -> None:
+    """The user opens the account in Chrome, then the bot takes over that tab. The bot never opens Chrome itself.
+
+    Used at the start of a store (no ``why``) and when Etsy asks for a sign-in or human check halfway. While it waits
+    the bot is not attached to Chrome and does not click or reload anything. It goes on when a normal Etsy page is open
+    in this store's profile. A restriction page still stops the job at once.
+    """
+    starting = not why
+    try:
+        shown_url = (driver.current_url or "").lower()
+    except Exception:
+        shown_url = ""
+    # A page of the account itself (/your/...) is what shows that it is signed in.
+    account_page = starting or not shown_url or "signin" in shown_url or "login" in shown_url
+    port, checked, wrong, unsure = _store["port"], _store["checked"], _store["wrong"], set()
+    let_go(driver)
+    started = now = time.time()
+    end = started + USER_WAIT_MINUTES * 60
+    tell_user(why)
+    log.info("The bot does not touch Chrome while it waits (up to %d minutes).", USER_WAIT_MINUTES)
+    enter_pressed()  # forget keys pressed before this message
+
+    def shown() -> list:
+        return sorted((str(tab.get("id")), str(tab.get("url")), str(tab.get("title"))) for tab in chrome_tabs(port))
+
+    before = shown()
+    changed_at = 0.0  # when the user last did something in Chrome
+    looked_at = started - LOOK_EVERY  # a page that is open already is used straight away
+    told_at = started
+    closed = 0
+    last_problem = ""
+    while now < end:
+        time.sleep(2)
+        now = time.time()
+        pressed = enter_pressed()
+        tabs = chrome_tabs(port)
+        if now - told_at >= 300:
+            told_at = now
+            log.info("Still waiting for you, %d minute(s) left.", round((end - now) / 60))
+        if not tabs:
+            closed += 1
+            if pressed or (closed == 4 and not starting):
+                log.warning('The bot\'s Chrome is not open. Open it with the "Etsy Chrome" shortcut (open_chrome.bat).')
+            continue
+        closed = 0
+        state = sorted((str(tab.get("id")), str(tab.get("url")), str(tab.get("title"))) for tab in tabs)
+        if state != before:
+            before = state
+            changed_at = now
+            looked_at = min(looked_at, now - LOOK_EVERY)
+
+        mine = [tab for tab in tabs if str(tab.get("id")) not in wrong]
+        targets = []
+        if now - looked_at >= LOOK_EVERY and now - changed_at >= 4:
+            targets = [tab for tab in mine if _may_be_open(tab, account_page) and str(tab.get("id")) not in unsure]
+        if not targets and pressed:
+            targets = [tab for tab in mine if _may_be_open(tab, False)][:1]
+            if not targets:
+                log.warning("No Etsy page is open in the bot's Chrome yet. Open %s", ETSY_LISTINGS_URL)
+        if not targets:
+            continue
+
+        looked_at = now
+        try:
+            for tab in targets:
+                tab_id = str(tab.get("id"))
+                take_back(driver, tab)
+                if not page_open(driver):
+                    let_go(driver)
+                    continue
+                if tab_id not in checked:
+                    found = tab_profile(driver)
+                    if found.lower() != _store["profile"].lower() and not (not found and pressed):
+                        driver.back()
+                        need = profile_name(_store["folder"], _store["profile"])
+                        if found:
+                            wrong.add(tab_id)
+                            log.warning("That Chrome profile is %s. This job needs %s.", profile_name(_store["folder"], found), need)
+                        else:
+                            unsure.add(tab_id)
+                            log.warning("The bot cannot read which profile that is. If it is %s, press Enter in this window.", need)
+                        let_go(driver)
+                        continue
+                    checked.add(tab_id)
+                    _store["guard"].before_navigation()
+                    driver.get(ETSY_LISTINGS_URL)
+                    time.sleep(3)
+                    if not page_open(driver):
+                        log.warning("Etsy is not open yet. Finish the sign-in or check in that window.")
+                        let_go(driver)
+                        continue
+                log.info("The account is open. The bot takes over.")
+                return
+        except HumanCheckTimeout:
+            raise
+        except Exception as exc:
+            problem = str(exc).strip().split("\n", 1)[0][:200]
+            if problem != last_problem:
+                last_problem = problem
+                log.warning("The bot could not take over Chrome: %s", problem)
+            let_go(driver)
+        before = shown()
+    raise HumanCheckTimeout(
+        f"The account of {_store['name']} was not opened in the bot's Chrome within {USER_WAIT_MINUTES} minutes"
+        if starting else f"{why}, and it was not finished within {USER_WAIT_MINUTES} minutes"
+    )
+
+
+def wait_if_closed(driver: WebDriver) -> None:
+    """The user closed the bot's Chrome: ask for it again instead of failing every row that is left."""
+    if not chrome_tabs(_store["port"]):
+        wait_for_user(driver, "The bot's Chrome window was closed")
+
+
+def open_store(
+    cfg: dict, user_data: Path, vpncmd: Path, store_info: dict, guard: TrafficGuard, *, use_vpn: bool, check_ip: bool,
+) -> tuple[Optional[WebDriver], str]:
+    """VPN and IP of the store, then wait for the user to open the account. Returns (driver, "") or (None, why not)."""
+    name, profile = store_info["name"], store_info["chrome_profile"]
+    expected_ip = (store_info.get("ip") or "").strip() if check_ip else ""
+    vpn_account = (store_info.get("vpn") or name).strip()
+    port = int(cfg.get("debug_port") or 9222)
+
+    # A Chrome opened on another store's VPN must not see the IP change, so it is closed before the VPN is switched.
+    ready = (not use_vpn or vpn_account_status(vpncmd, vpn_account) == "up") and (not expected_ip or read_ip() == expected_ip)
+    if not ready:
+        close_chrome(port)
+        if chrome_tabs(port):
+            return None, "The bot's Chrome could not be closed before changing the VPN. Close it and send the file again."
+        if use_vpn:
+            disconnect_all_vpns(vpncmd, cfg)
+            time.sleep(2)
+            if not connect_store_vpn(vpncmd, vpn_account) or not wait_for_vpn(vpncmd, vpn_account):
+                return None, f"VPN {vpn_account} did not connect"
+        if expected_ip:
+            ok, shown = wait_for_expected_ip(expected_ip)
+            if not ok:
+                return None, f"IP mismatch: expected {expected_ip}, this laptop has {shown or 'unknown'}"
+    try:
+        folder = automation_user_data(user_data, profile)
+    except Exception as exc:
+        return None, str(exc)
+
+    _store.clear()
+    _store.update(port=port, name=name, profile=profile, folder=folder, ip=expected_ip, guard=guard, checked=set(), wrong=set())
+    driver = webdriver.Chrome.__new__(webdriver.Chrome)  # not attached to anything until the user has the account open
+    try:
+        wait_for_user(driver)
+    except EtsyAccessRestricted:
+        let_go(driver)
+        raise
+    except HumanCheckTimeout as exc:
+        return None, str(exc)
+    return driver, ""
+
+
+def close_store(cfg: dict, vpncmd: Path, driver: Optional[WebDriver], *, use_vpn: bool) -> None:
+    """Close the bot's Chrome, then the VPN. The Reverb bot uses the same Chrome port, so nothing may stay open."""
+    port = int(cfg.get("debug_port") or 9222)
+    if driver is not None:
+        let_go(driver)
+    close_chrome(port)
+    if use_vpn and not chrome_tabs(port):
+        disconnect_all_vpns(vpncmd, cfg)
 
 
 def pace_etsy_navigation(driver: WebDriver) -> None:
@@ -2768,53 +3020,38 @@ def process_store(
     profile = store_info["chrome_profile"]
     expected_ip = (store_info.get("ip") or "").strip()
     vpn_account = (store_info.get("vpn") or store_name).strip()
-    port = int(cfg.get("debug_port") or 9222)
     pacing = pacing_settings(cfg)
     guard = TrafficGuard(ROOT, user_data, profile)
     guard.ensure_allowed()
     driver: Optional[WebDriver] = None
-    chrome_proc: Optional[subprocess.Popen] = None
     keep_chrome_open = False
 
     log.info("=" * 65)
     log.info("Processing Store: %s | Chrome: %s | VPN: %s | IP: %s", store_name, profile, vpn_account, expected_ip or "(none)")
     log.info("=" * 65)
 
-    if use_vpn:
-        disconnect_all_vpns(vpncmd, cfg)
-        time.sleep(2)
-        if not connect_store_vpn(vpncmd, vpn_account) or not wait_for_vpn(vpncmd, vpn_account):
-            mark(rows, "FAILED", f"VPN {vpn_account} did not connect")
-            return
-
     try:
-        close_chrome(port)
-        profile_dir = automation_user_data(user_data, profile)
-        chrome_proc = start_chrome(chrome, profile_dir, profile, port)
-        driver = connect_selenium(port)
-        driver.etsy_traffic_guard = guard
-
-        if check_ip:
-            ok, shown = wait_for_expected_ip(driver, expected_ip) if expected_ip else (False, read_ip(driver))
-            if expected_ip and not ok:
-                msg = f"IP mismatch: expected {expected_ip}, detected {shown or 'unknown'}"
-                log.error("%s: %s", store_name, msg)
-                mark(rows, "FAILED", msg)
-                return
+        driver, why = open_store(cfg, user_data, vpncmd, store_info, guard, use_vpn=use_vpn, check_ip=check_ip)
+        if driver is None:
+            log.error("%s: %s", store_name, why)
+            mark(rows, "FAILED", why)
+            return
 
         for idx, row in enumerate(rows, start=1):
             log.info("--- Store %s | Row %d/%d | SKU: %s ---", store_name, idx, len(rows), row.sku)
             try:
+                wait_if_closed(driver)
                 res_status = create_etsy_listing(driver, row)
                 row.status = "OK"
                 row.detail = res_status
             except HumanCheckTimeout:
                 raise
             except Exception as exc:
-                wait_for_human_or_login(driver)
+                if chrome_tabs(_store["port"]):  # when the user closed Chrome, only this row fails
+                    wait_for_human_or_login(driver)
+                    screenshot(driver, f"fail_{row.sku}")
+                    dump_form(driver, row.sku)
                 log.exception("Failed row %d (%s): %s", row.row_number, row.sku, exc)
-                screenshot(driver, f"fail_{row.sku}")
-                dump_form(driver, row.sku)
                 row.status = "FAILED"
                 row.detail = str(exc)
             if on_progress:
@@ -2825,20 +3062,15 @@ def process_store(
         keep_chrome_open = True
         raise
     except Exception as exc:
-        log.exception("Chrome launch failed for %s", store_name)
-        mark(rows, "FAILED", f"Chrome launch failed: {exc}")
+        log.exception("Stopped store %s", store_name)
+        mark(rows, "FAILED", f"Stopped: {exc}")
     finally:
         if keep_chrome_open:
-            log.error("Chrome was left open on the Etsy check. Finish it there, then send the Remaining file again.")
+            if driver is not None:
+                let_go(driver)
+            log.error("Chrome was left open on the Etsy page. Look at it there, then send the Remaining file again.")
         else:
-            try:
-                if driver:
-                    driver.quit()
-            except Exception:
-                pass
-            close_chrome(port, chrome_proc)
-            if use_vpn:
-                disconnect_all_vpns(vpncmd, cfg)
+            close_store(cfg, vpncmd, driver, use_vpn=use_vpn)
 
 
 # -------------------------------------------------------------

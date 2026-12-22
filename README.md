@@ -10,7 +10,7 @@ Built specifically for high-volume Etsy sellers managing multiple stores with de
 
 1. **Dedicated Store IP & VPN Connection**:
    - Integrated with **SoftEther VPN Client** (`vpncmd.exe`) matching your existing Reverb workflow.
-   - Connects the store's designated VPN before opening Chrome, verifies outgoing public IP via `https://nordvpn.com/what-is-my-ip/` and `https://api.ipify.org`, and disconnects cleanly when done.
+   - Connects the store's designated VPN, verifies the laptop's public IP, then waits for you to open the account in Chrome. Closes that Chrome and disconnects when done.
    - Also supports dedicated HTTP/SOCKS5 proxy per store.
 
 2. **Persistent Chrome Profile Isolation**:
@@ -172,6 +172,19 @@ python gui.py
 Provides visual store configuration, live proxy latency testing, Excel importing, progress bar, and instant SEO tag generator.
 
 
+## You open Chrome, the bot takes over
+
+The three Excel bots (`create_listing`, `price_stock`, `sku_replace`) never open Chrome themselves:
+
+1. Start the job. The bot connects the VPN, checks the IP and says **WAITING FOR YOU TO OPEN THE ACCOUNT**.
+2. Open Chrome with `open_chrome.bat` (put a shortcut to it on the desktop). A normal Chrome cannot be used, because
+   Chrome does not let tools control its normal User Data folder.
+3. Pick the store's profile, check the IP and open the Etsy listings page.
+4. The bot sees the page, checks that it is this store's profile and starts. If it does not, press Enter in its window.
+
+Wait for the message before opening Chrome: a Chrome that is open on the wrong VPN or IP is closed first. The bot waits
+up to 2 hours, also when Etsy asks for a sign-in or human check halfway. At the end of a store its Chrome is closed.
+
 ## Excel bot traffic controls
 
 The `create_listing`, `price_stock`, and `sku_replace` Excel jobs share pacing:
@@ -190,7 +203,7 @@ job searches again. Candidate SKU values are still checked in the editor.
 An access restriction stops the job, keeps unfinished rows in the Remaining
 Excel, and records a six-second local cooldown under `traffic_state/`, keyed by
 Chrome data directory and profile. Another Excel job for that same profile stops
-before changing the VPN or launching Chrome while the cooldown is active.
+before changing the VPN or asking for Chrome while the cooldown is active.
 Six seconds is only a local pause, not a promise of Etsy unblocking access.
 The job still stops on restriction; this does not automatically retry a blocked listing.
 After it expires, check Etsy manually in the same profile before resubmitting

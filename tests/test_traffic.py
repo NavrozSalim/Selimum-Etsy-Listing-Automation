@@ -1,3 +1,4 @@
+import itertools
 import sys
 import tempfile
 import unittest
@@ -10,7 +11,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "create_listing"))
 import create_listing as cl
 import etsy_edit as edit
-from etsy_traffic import TrafficGuard, EtsyAccessRestricted
+from etsy_traffic import TrafficGuard, EtsyAccessRestricted, HumanCheckTimeout
 
 
 class TrafficTests(unittest.TestCase):
@@ -125,10 +126,74 @@ class TrafficTests(unittest.TestCase):
     def test_edit_rows_share_pacing_and_skip_finished_rows(self):
         rows = [SimpleNamespace(status=s, sku=str(i), detail="") for i, s in enumerate(("OK", "", ""))]
         driver = Mock()
-        with patch.object(cl, "ROOT", self.root), patch.object(cl, "close_chrome"), patch.object(cl, "automation_user_data", return_value=self.root), patch.object(cl, "start_chrome"), patch.object(cl, "connect_selenium", return_value=driver), patch.object(cl, "human_row_pause") as pause:
+        with patch.object(cl, "ROOT", self.root), patch.object(cl, "open_store", return_value=(driver, "")), patch.object(cl, "close_store") as close, patch.object(cl, "wait_if_closed"), patch.object(cl, "human_row_pause") as pause:
             edit.run_store_rows({}, self.root, self.root, self.root, {"name": "Test", "chrome_profile": "Default"}, rows, Mock(return_value="Saved"), use_vpn=False, check_ip=False)
         self.assertEqual([call.args[:2] for call in pause.call_args_list], [(1, 2), (2, 2)])
+        close.assert_called_once()
         self.assertTrue(all(row.status == "OK" for row in rows))
+
+    def _open_store(self, vpn_state, ip, **patches):
+        """open_store with everything outside Python replaced. Returns its result and the order of the steps."""
+        steps = []
+        def step(name, result=None):
+            return Mock(side_effect=lambda *args, **kwargs: (steps.append(name), result)[1])
+        info = {"name": "TEST", "chrome_profile": "Profile 1", "ip": "1.2.3.4", "vpn": "TEST"}
+        fakes = dict(
+            close_chrome=step("close chrome"), chrome_tabs=Mock(return_value=[]), vpn_account_status=Mock(return_value=vpn_state),
+            disconnect_all_vpns=step("vpn off"), connect_store_vpn=step("vpn on", True), wait_for_vpn=Mock(return_value=True),
+            read_ip=Mock(return_value=ip), wait_for_expected_ip=Mock(return_value=(True, "1.2.3.4")),
+            automation_user_data=Mock(return_value=self.root), wait_for_user=step("wait for user"),
+        )
+        fakes.update(patches)
+        with patch.multiple(cl, **fakes), patch.dict(cl._store, clear=True), patch.object(cl.time, "sleep"):
+            return cl.open_store({}, self.root, self.root, info, self.guard, use_vpn=True, check_ip=True), steps
+
+    def test_chrome_is_closed_before_the_vpn_changes(self):
+        (driver, why), steps = self._open_store("down", "9.9.9.9")
+        self.assertIsNotNone(driver)
+        self.assertEqual(steps, ["close chrome", "vpn off", "vpn on", "wait for user"])
+
+    def test_open_chrome_is_kept_when_vpn_and_ip_are_right(self):
+        (driver, why), steps = self._open_store("up", "1.2.3.4")
+        self.assertIsNotNone(driver)
+        self.assertEqual(steps, ["wait for user"])
+
+    def test_vpn_is_not_changed_while_chrome_is_still_open(self):
+        (driver, why), steps = self._open_store("down", "9.9.9.9", chrome_tabs=Mock(return_value=[{"id": "1"}]))
+        self.assertIsNone(driver)
+        self.assertIn("could not be closed", why)
+        self.assertEqual(steps, ["close chrome"])
+
+    def test_nobody_opens_the_account(self):
+        (driver, why), _ = self._open_store("up", "1.2.3.4", wait_for_user=Mock(side_effect=HumanCheckTimeout("not opened")))
+        self.assertIsNone(driver)
+        self.assertEqual(why, "not opened")
+
+    def _wait_for_user(self, profile_found):
+        driver = Mock(spec=["get", "back"])
+        info = dict(port=1, name="TEST", profile="Profile 1", folder=self.root, ip="", guard=Mock(), checked=set(), wrong=set())
+        tab = {"id": "A", "url": cl.ETSY_LISTINGS_URL, "title": "Etsy"}
+        with patch.dict(cl._store, info, clear=True), patch.object(cl, "chrome_tabs", return_value=[tab]), patch.object(cl, "take_back") as take, \
+                patch.object(cl, "page_open", return_value=True), patch.object(cl, "tab_profile", return_value=profile_found), \
+                patch.object(cl, "tell_user"), patch.object(cl, "enter_pressed", return_value=False), patch.object(cl, "USER_WAIT_MINUTES", 2), \
+                patch.object(cl.time, "sleep"), patch.object(cl.time, "time", side_effect=itertools.count(1000, 2)):
+            try:
+                cl.wait_for_user(driver)
+                return driver, take, True
+            except HumanCheckTimeout:
+                return driver, take, False
+
+    def test_bot_takes_over_the_page_the_user_opened(self):
+        driver, take, opened = self._wait_for_user("Profile 1")
+        self.assertTrue(opened)
+        take.assert_called_once()
+        driver.get.assert_called_once_with(cl.ETSY_LISTINGS_URL)
+
+    def test_bot_does_not_touch_another_stores_profile(self):
+        driver, take, opened = self._wait_for_user("Profile 2")
+        self.assertFalse(opened)
+        take.assert_called_once()
+        driver.get.assert_not_called()
 
     def test_restricted_job_preserves_remaining_workbook(self):
         from openpyxl import Workbook, load_workbook
