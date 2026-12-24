@@ -139,6 +139,42 @@ class OwnChromeTests(unittest.TestCase):
         self.assertIn("Sign in to Etsy", self.waiting)
         self.assertEqual(json.loads(self.status.read_text())["waiting"], "")
 
+    def test_one_click_laptop_connects_the_chosen_ip_first_and_keeps_it(self):
+        """No shop is opened before the chosen SoftEther connection is up and its IP is there."""
+        cfg = {"own_chrome": True, "debug_port": 9333, "other_vpns": ["IQ"], "stores": {"AMH": {"vpn": "AMH"}}}
+        info = {"name": "AMH", "chrome_profile": "Default", "vpn": "AMH", "ip": "9.9.9.9"}
+        for ips, opened in ((["5.5.5.5", "9.9.9.9"], 1), (["5.5.5.5"], 0)):
+            self.tabs[:], self.started[:], calls, left = [], [], [], list(ips)
+            with patch.object(cl, "run_vpncmd", side_effect=lambda _v, parts, timeout=0: calls.append(parts) or Mock(returncode=0, stdout="", stderr="")), \
+                    patch.object(cl, "vpn_account_status", side_effect=["down", "up"]), \
+                    patch.object(cl, "close_chrome"), patch.object(cl, "read_ip", side_effect=lambda: left.pop(0) if len(left) > 1 else left[0]):
+                driver, *_ = cl.open_store(cfg, Path("C:/bot/chrome"), Path("x"), info, Mock(), use_vpn=True, check_ip=True, chrome=Path("chrome.exe"))
+                self.assertEqual((driver is not None, len(self.started)), (bool(opened), opened))
+                self.assertEqual(calls, [["AccountDisconnect", "AMH"], ["AccountDisconnect", "IQ"], ["AccountConnect", "AMH"]])
+                self.tabs[:] = []
+                cl.close_store(cfg, Path("x"), None, use_vpn=True)
+                self.assertEqual(len(calls), 3)     # the connection stays on: this laptop runs one store
+
+    def test_another_store_open_in_the_same_chrome_is_not_used(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for name in ("Default", "Profile 9"):
+                (Path(folder) / name).mkdir()
+                (Path(folder) / name / "Preferences").write_text("{}")
+            self.assertTrue(cl.several_profiles(Path(folder)))
+            self.tabs[:] = [{"id": "7", "url": cl.ETSY_LISTINGS_URL}]
+            found = iter(["Default", "Profile 9"])
+
+            def chrome(args):
+                self.started.append(args)
+                self.tabs.append({"id": "8", "url": cl.ETSY_LISTINGS_URL})
+
+            with patch.object(cl, "tab_profile", side_effect=lambda _d: next(found)), patch.object(cl.subprocess, "Popen", side_effect=chrome):
+                driver, *_ = cl.open_store({"own_chrome": True, "debug_port": 9333}, Path(folder), Path("x"), {"name": "AMH", "chrome_profile": "Profile 9"},
+                                             Mock(), use_vpn=False, check_ip=False, chrome=Path("chrome.exe"))
+        self.assertIsNotNone(driver)
+        self.assertEqual(len(self.started), 1)
+        self.assertIn("--profile-directory=Profile 9", self.started[0])
+
     def test_a_page_left_by_an_earlier_job_is_loaded_again(self):
         self.tabs[:] = [{"id": "1", "url": cl.ETSY_LISTINGS_URL}]
         self.open_store()

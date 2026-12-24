@@ -523,8 +523,9 @@ def vpn_account_status(vpncmd: Path, account: str) -> str:
 
 def disconnect_all_vpns(vpncmd: Path, cfg: dict) -> None:
     seen = set()
-    for info in (cfg.get("stores") or {}).values():
-        account = (info.get("vpn") or "").strip()
+    # A one-click laptop knows one store, so setup also wrote down the other connections of this laptop.
+    for account in [*((info.get("vpn") or "") for info in (cfg.get("stores") or {}).values()), *(cfg.get("other_vpns") or [])]:
+        account = account.strip()
         if not account or account in seen:
             continue
         seen.add(account)
@@ -646,6 +647,11 @@ def close_chrome(port: int) -> None:
             time.sleep(1)
             if not chrome_tabs(port):
                 break
+
+
+def several_profiles(folder: Path) -> bool:
+    """More than one store can be open in this Chrome, so the bot looks which profile a tab belongs to."""
+    return sum(1 for found in folder.glob("*/Preferences") if re.fullmatch(r"Default|Profile \d+", found.parent.name)) > 1
 
 
 def chrome_tabs(port: int) -> list[dict]:
@@ -1178,7 +1184,7 @@ def page_open(driver: WebDriver) -> bool:
 def open_own_chrome() -> bool:
     """One-click laptop: the bot opens its own Chrome (its own folder) on the listings page. In a Chrome that is open
     already this only adds a tab. The person signed in there once, during setup. False: the page was open already."""
-    if any(_may_be_open(tab, True) for tab in chrome_tabs(_store["port"])):
+    if any(_may_be_open(tab, True) for tab in chrome_tabs(_store["port"]) if str(tab.get("id")) not in _store["wrong"]):
         return False
     _store["guard"].before_navigation()
     log.info("Opening Chrome with %s", ETSY_LISTINGS_URL)
@@ -1263,6 +1269,8 @@ def wait_for_user(driver: WebDriver, why: str = "") -> None:
             closed += 1
             if own and closed % 30 == 0:
                 open_own_chrome()  # the user closed it: a minute later it is there again
+            elif own and closed == 15:
+                log.warning("The bot's Chrome is not open. Close any other Chrome window of a listing bot on this laptop.")
             elif not own and (pressed or (closed == 4 and not starting)):
                 log.warning('The bot\'s Chrome is not open. Open it with the "Etsy Chrome" shortcut (open_chrome.bat).')
             continue
@@ -1297,7 +1305,7 @@ def wait_for_user(driver: WebDriver, why: str = "") -> None:
                 if not page_open(driver):
                     let_go(driver)
                     continue
-                if tab_id not in checked and not own:  # a one-click laptop has one profile
+                if tab_id not in checked and (not own or _store["several"]):
                     found = tab_profile(driver)
                     if found.lower() != _store["profile"].lower() and not (not found and pressed):
                         driver.back()
@@ -1305,6 +1313,8 @@ def wait_for_user(driver: WebDriver, why: str = "") -> None:
                         if found:
                             wrong.add(tab_id)
                             log.warning("That Chrome profile is %s. This job needs %s.", profile_name(_store["folder"], found), need)
+                            if own:
+                                open_own_chrome()
                         else:
                             unsure.add(tab_id)
                             log.warning("The bot cannot read which profile that is. If it is %s, press Enter in this window.", need)
@@ -1375,7 +1385,7 @@ def open_store(
 
     _store.clear()
     _store.update(port=port, name=name, profile=profile, folder=folder, ip=expected_ip, guard=guard, checked=set(), wrong=set(),
-                  chrome=chrome if cfg.get("own_chrome") else None)
+                  chrome=chrome if cfg.get("own_chrome") else None, several=several_profiles(folder))
     driver = webdriver.Chrome.__new__(webdriver.Chrome)  # not attached to anything until the user has the account open
     try:
         wait_for_user(driver)
@@ -1388,12 +1398,15 @@ def open_store(
 
 
 def close_store(cfg: dict, vpncmd: Path, driver: Optional[WebDriver], *, use_vpn: bool) -> None:
-    """Close the bot's Chrome, then the VPN. The Reverb bot uses the same Chrome port, so nothing may stay open."""
+    """Close the bot's Chrome, then the VPN. The Reverb bot uses the same Chrome port, so nothing may stay open.
+
+    A one-click laptop runs one store, so its connection stays on.
+    """
     port = int(cfg.get("debug_port") or 9222)
     if driver is not None:
         let_go(driver)
     close_chrome(port)
-    if use_vpn and not chrome_tabs(port):
+    if use_vpn and not cfg.get("own_chrome") and not chrome_tabs(port):
         disconnect_all_vpns(vpncmd, cfg)
 
 
