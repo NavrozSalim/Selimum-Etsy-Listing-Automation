@@ -6,6 +6,8 @@ Finds an existing listing by its SKU in Shop Manager, opens it in the standard l
 """
 from __future__ import annotations
 
+import json
+import os
 import re
 import sys
 import time
@@ -121,13 +123,13 @@ def _search_state(driver: WebDriver, state: str, sku: str) -> list[str]:
 
 def _open_editor(driver: WebDriver, listing_id: str) -> None:
     cl.navigate_etsy(driver, EDIT_URL.format(listing_id))
-    time.sleep(3)
+    time.sleep(1)
     cl.wait_for_human_or_login(driver)
     deadline = time.time() + EDITOR_TIMEOUT
     while time.time() < deadline:
         screen = cl.listing_screen(driver)
         url = driver.current_url or ""
-        if screen.get("quick") and not screen.get("editor"):
+        if screen.get("quick") and not screen.get("editor") and time.time() >= deadline - EDITOR_TIMEOUT + 2:
             raise RuntimeError("Etsy opened Quick listing instead of the standard editor. Nothing was changed.")
         if "listing-editor/edit" in url and screen.get("editor"):
             cl.dismiss_discard_modal(driver)
@@ -145,7 +147,74 @@ def _editor_sku(driver: WebDriver) -> Optional[str]:
     el = _wait_input(driver, "sku")
     if el is None:
         return None
-    return (el.get_attribute("value") or "").strip()
+    # The box can be there a moment before Etsy fills it in.
+    deadline = time.time() + 3
+    while True:
+        shown = (el.get_attribute("value") or "").strip()
+        if shown or time.time() >= deadline:
+            return shown
+        time.sleep(0.3)
+        el = _visible_input(driver, "sku") or el
+
+
+class ListingIds:
+    """The listing of each SKU, kept on this laptop, so the next job opens it directly instead of searching for it.
+
+    Only a shortcut: the SKU on the listing is compared before anything is changed. A draft is never remembered, because
+    it can be published later, and these bots must know whether they save a draft or a live listing.
+    """
+
+    def __init__(self, path: Path):
+        self.path = path
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        self.ids = data if isinstance(data, dict) else {}
+
+    @staticmethod
+    def _key(sku: str) -> str:
+        return f"{cl._store.get('name', '')}|{sku.strip().lower()}"
+
+    def get(self, sku: str) -> str:
+        found = str(self.ids.get(self._key(sku)) or "")
+        return found if found.isdigit() else ""
+
+    def put(self, sku: str, listing_id: str) -> None:
+        """An empty listing_id forgets the SKU."""
+        if self.get(sku) == listing_id:
+            return
+        self.ids.pop(self._key(sku), None)
+        if listing_id:
+            self.ids[self._key(sku)] = listing_id
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            part = self.path.with_suffix(".new")
+            part.write_text(json.dumps(self.ids), encoding="utf-8")
+            os.replace(part, self.path)
+        except OSError as exc:
+            cl.log.debug("The listing ids could not be kept: %s", exc)
+
+
+known = ListingIds(cl.DATA_DIR / "etsy_listing_ids.json")
+
+
+def _open_known(driver: WebDriver, sku: str) -> bool:
+    """Open the remembered listing of this SKU. False when there is none or it has another SKU now."""
+    listing_id = known.get(sku)
+    if not listing_id:
+        return False
+    try:
+        _open_editor(driver, listing_id)
+        if (_editor_sku(driver) or "").lower() == sku.strip().lower():
+            cl.log.info("Opened SKU %s directly (listing %s)", sku, listing_id)
+            return True
+    except cl.HumanCheckTimeout:
+        raise
+    except RuntimeError as exc:
+        cl.log.info("Listing %s did not open directly: %s", listing_id, exc)
+    known.put(sku, "")
+    return False
 
 
 def open_listing_by_sku(driver: WebDriver, sku: str) -> str:
@@ -155,6 +224,8 @@ def open_listing_by_sku(driver: WebDriver, sku: str) -> str:
     key = sku.strip().lower()
     if guard is not None and guard.missing_skus.get(key, 0) > time.monotonic():
         raise RuntimeError(f"No listing with SKU {sku} found (cached for 10 minutes in this session)")
+    if _open_known(driver, sku):
+        return "active"
     seen: set[str] = set()
     no_sku_box = 0
     for state in STATES:
@@ -173,6 +244,7 @@ def open_listing_by_sku(driver: WebDriver, sku: str) -> str:
                 continue
             if found.lower() == sku.strip().lower():
                 cl.log.info("Found SKU %s on listing %s (%s)", sku, listing_id, state)
+                known.put(sku, listing_id if state == "active" else "")
                 return state
     if no_sku_box:
         raise RuntimeError(
@@ -260,12 +332,16 @@ def update_sku(driver: WebDriver, sku: str, new_sku: str, upc: str) -> str:
         upc_box = driver.execute_script(_UPC_JS)
         if upc_box is None:
             raise RuntimeError("This Etsy listing editor has no UPC/GTIN box. Nothing was changed.")
+    listing_id = known.get(sku)
+    known.put(sku, "")
     _set_field(driver, "sku", new_sku, "SKU")
     if upc_box is not None:
         if not cl.set_input_value(driver, upc_box, upc):
             raise RuntimeError(f"Etsy did not keep the new UPC ({upc})")
         cl.log.info("Set UPC: %s", upc)
     result = save_listing(driver, state)
+    if listing_id:
+        known.put(new_sku, listing_id)
     guard = getattr(driver, "etsy_traffic_guard", None)
     if guard is not None:
         guard.missing_skus.pop(new_sku.strip().lower(), None)
@@ -321,7 +397,7 @@ def run_job(args, excel_path: Path, rows: list, apply_row: Callable, folder: Pat
             )
     except cl.HumanCheckTimeout as exc:
         cl.log.error("Stopped: %s", exc)
-        code = 3
+        code = 4 if isinstance(exc, cl.EtsyAccessRestricted) else 3  # 4: the web app holds this shop until a person looked
     finally:
         done_path, remain_path = save_split()
         ok = sum(1 for row in all_rows if row.status == "OK")
@@ -365,7 +441,8 @@ def run_store_rows(
     cl.log.info("=" * 65)
 
     try:
-        driver, why = cl.open_store(cfg, user_data, vpncmd, store_info, guard, use_vpn=use_vpn, check_ip=check_ip)
+        driver, why = cl.open_store(cfg, user_data, vpncmd, store_info, guard, use_vpn=use_vpn, check_ip=check_ip,
+                                    chrome=chrome)
         if driver is None:
             cl.log.error("%s: %s", store_name, why)
             cl.mark(rows, "FAILED", why)
@@ -373,6 +450,7 @@ def run_store_rows(
 
         pending = [row for row in rows if not row.status]
         for idx, row in enumerate(pending, start=1):
+            cl.tell_page(done=idx - 1, total=len(pending), sku=row.sku)
             cl.log.info("--- Store %s | Row %d/%d | SKU: %s ---", store_name, idx, len(pending), row.sku)
             try:
                 cl.wait_if_closed(driver)
@@ -388,6 +466,7 @@ def run_store_rows(
                 cl.log.error("FAIL %s: %s", row.sku, exc)
                 row.status = "FAILED"
                 row.detail = str(exc)
+            cl.tell_page(done=idx)
             if on_progress:
                 on_progress()
             cl.human_row_pause(idx, len(pending), pacing)

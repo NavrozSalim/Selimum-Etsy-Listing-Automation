@@ -28,6 +28,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
@@ -56,7 +57,8 @@ from core.tag_engine import generate_etsy_tags, validate_tags, format_tags_outpu
 import etsy_output
 from etsy_traffic import TrafficGuard, HumanCheckTimeout, EtsyAccessRestricted
 
-STORES_PATH = ROOT / "stores.json"
+STORES_PATH = Path(os.environ.get("LISTING_BOT_STORES") or ROOT / "stores.json")  # a one-click laptop has its own file
+DATA_DIR = Path(os.environ.get("LISTING_BOT_DATA") or ROOT / "output")
 LOG_PATH = BOT_DIR / "create_listing.log"
 OUTPUT_DIR = ROOT / "output"
 FAILURES_DIR = OUTPUT_DIR / "failures"
@@ -84,6 +86,7 @@ BREAK_PAUSE = (120, 300)
 CHROME_CONNECT_TIMEOUT = 35
 USER_WAIT_MINUTES = 120  # how long the bot waits for you to open the account, or to finish a sign-in or human check
 LOOK_EVERY = 20  # seconds between two looks at the page you have open
+OWN_CHROME_GRACE = 45  # one-click laptop: the page the bot opened itself may take this long before it asks for help
 MAX_PHOTOS = 10
 
 HEADER_MAP = {
@@ -134,6 +137,21 @@ logging.basicConfig(
 )
 log = logging.getLogger("etsy_listing")
 
+_shown = {"done": 0, "total": 0, "sku": "", "waiting": ""}
+
+
+def tell_page(**news: Any) -> None:
+    """How far the bot is and what it waits for. The Listing Runner sends it to the Auto Bot page (LISTING_BOT_STATUS)."""
+    _shown.update(news)
+    path = os.environ.get("LISTING_BOT_STATUS")
+    if not path:
+        return
+    try:
+        Path(path + ".new").write_text(json.dumps(_shown), encoding="utf-8")
+        os.replace(path + ".new", path)
+    except OSError as exc:
+        log.debug("The progress could not be written: %s", exc)
+
 
 @dataclass
 class ListingRow:
@@ -165,6 +183,7 @@ class ListingRow:
     status: str = ""
     detail: str = ""
     photos_done: bool = False
+    photo_files: Any = None  # the download of its photos, once started
 
 
 def _load_config() -> dict:
@@ -757,10 +776,21 @@ def wait_for_debug_port(port: int) -> None:
 def local_chromedriver(browser_version: str) -> Path:
     cache = Path.home() / ".cache" / "selenium" / "chromedriver" / "win64"
     drivers = [path for path in cache.glob("*/chromedriver.exe") if path.is_file()]
-    if not drivers:
-        raise RuntimeError("ChromeDriver is not installed in the Selenium cache.")
     major = (browser_version or "").split(".", 1)[0]
     same_major = [path for path in drivers if path.parent.name.startswith(f"{major}.")]
+    if major and not same_major:
+        # A new laptop, or Chrome updated itself: Selenium gets the driver of this version from Google.
+        try:
+            from selenium.webdriver.common.selenium_manager import SeleniumManager
+
+            os.environ.setdefault("SE_AVOID_STATS", "true")
+            log.info("Getting ChromeDriver %s.", major)
+            found = SeleniumManager().binary_paths(["--driver", "chromedriver", "--browser", "chrome", "--browser-version", major])
+            return Path(found["driver_path"])
+        except Exception as exc:
+            log.warning("ChromeDriver %s could not be downloaded: %s", major, str(exc)[:200])
+    if not drivers:
+        raise RuntimeError("ChromeDriver is not on this laptop and could not be downloaded. Check the internet connection.")
     pool = same_major or drivers
     return max(pool, key=lambda path: [int(part) if part.isdigit() else 0 for part in path.parent.name.split(".")])
 
@@ -891,11 +921,10 @@ def wait_for_expected_ip(expected: str) -> tuple[bool, str]:
 # -------------------------------------------------------------
 def download_photos(row: ListingRow) -> list[str]:
     PHOTO_DIR.mkdir(parents=True, exist_ok=True)
-    paths: list[str] = []
-    for i, url in enumerate(row.photos, start=1):
+
+    def one(i: int, url: str) -> str:
         if Path(url).is_file():
-            paths.append(str(Path(url)))
-            continue
+            return str(Path(url))
         try:
             resp = requests.get(url, timeout=30, headers={"User-Agent": "Mozilla/5.0"})
             resp.raise_for_status()
@@ -907,9 +936,29 @@ def download_photos(row: ListingRow) -> list[str]:
                 ext = "webp"
             dest = PHOTO_DIR / f"{re.sub(r'[^A-Za-z0-9._-]+', '_', row.sku)[:30]}_{i}.{ext}"
             dest.write_bytes(resp.content)
-            paths.append(str(dest))
+            return str(dest)
         except Exception as exc:
             log.warning("Photo download failed %s: %s", url[:80], exc)
+            return ""
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        return [path for path in pool.map(one, range(1, len(row.photos) + 1), row.photos) if path]
+
+
+_photo_worker = ThreadPoolExecutor(max_workers=1)
+
+
+def fetch_photos_early(row: Optional[ListingRow]) -> None:
+    """Get the next product's photos while the bot pauses, so its form does not wait for them."""
+    if row is not None and row.photos and row.photo_files is None:
+        row.photo_files = _photo_worker.submit(download_photos, row)
+
+
+def photos_of(row: ListingRow) -> list[str]:
+    fetch_photos_early(row)
+    paths = row.photo_files.result()
+    if not paths:
+        row.photo_files = None  # nothing came: the next step tries again
     return paths
 
 
@@ -1126,8 +1175,27 @@ def page_open(driver: WebDriver) -> bool:
     return bool(driver.find_element(By.TAG_NAME, "body").text.strip()) and not human_check_showing(driver)
 
 
+def open_own_chrome() -> bool:
+    """One-click laptop: the bot opens its own Chrome (its own folder) on the listings page. In a Chrome that is open
+    already this only adds a tab. The person signed in there once, during setup. False: the page was open already."""
+    if any(_may_be_open(tab, True) for tab in chrome_tabs(_store["port"])):
+        return False
+    _store["guard"].before_navigation()
+    log.info("Opening Chrome with %s", ETSY_LISTINGS_URL)
+    subprocess.Popen([
+        str(_store["chrome"]), f"--remote-debugging-port={_store['port']}", f"--user-data-dir={_store['folder']}",
+        f"--profile-directory={_store['profile']}", "--no-first-run", "--no-default-browser-check", ETSY_LISTINGS_URL,
+    ])
+    return True
+
+
 def tell_user(why: str) -> None:
-    if why:
+    tell_page(waiting=(f"{why}. Finish it" if why else "Sign in to Etsy, or finish the check it shows,")
+              + f" in the bot's Chrome window, until your Etsy listings page of {_store['name']} is open.")
+    if not why and _store.get("chrome"):
+        log.warning("THE BOT NEEDS YOU: sign in to Etsy (%s) in the Chrome window that the bot opened.", _store["name"])
+        log.warning("Then open your listings page there: %s", ETSY_LISTINGS_URL)
+    elif why:
         log.warning("THE BOT NEEDS YOU: %s.", why)
         log.warning("Finish it yourself in the same Chrome window, until your Etsy page is open: %s", ETSY_LISTINGS_URL)
     else:
@@ -1143,7 +1211,8 @@ def tell_user(why: str) -> None:
 
 
 def wait_for_user(driver: WebDriver, why: str = "") -> None:
-    """The user opens the account in Chrome, then the bot takes over that tab. The bot never opens Chrome itself.
+    """The user opens the account in Chrome, then the bot takes over that tab. Only on a one-click laptop the bot opens
+    Chrome itself, and asks the user when the account is not open there after a short while.
 
     Used at the start of a store (no ``why``) and when Etsy asks for a sign-in or human check halfway. While it waits
     the bot is not attached to Chrome and does not click or reload anything. It goes on when a normal Etsy page is open
@@ -1160,8 +1229,14 @@ def wait_for_user(driver: WebDriver, why: str = "") -> None:
     let_go(driver)
     started = now = time.time()
     end = started + USER_WAIT_MINUTES * 60
-    tell_user(why)
-    log.info("The bot does not touch Chrome while it waits (up to %d minutes).", USER_WAIT_MINUTES)
+    own = bool(_store.get("chrome"))
+    asked = not (own and starting)
+    old_page = False  # left open by an earlier job: it can still show that job's restriction, so it is loaded again
+    if own and (starting or not chrome_tabs(port)):
+        old_page = not open_own_chrome()
+    if asked:
+        tell_user(why)
+        log.info("The bot does not touch Chrome while it waits (up to %d minutes).", USER_WAIT_MINUTES)
     enter_pressed()  # forget keys pressed before this message
 
     def shown() -> list:
@@ -1178,12 +1253,17 @@ def wait_for_user(driver: WebDriver, why: str = "") -> None:
         now = time.time()
         pressed = enter_pressed()
         tabs = chrome_tabs(port)
+        if not asked and now - started >= OWN_CHROME_GRACE:
+            asked = True
+            tell_user(why)
         if now - told_at >= 300:
             told_at = now
             log.info("Still waiting for you, %d minute(s) left.", round((end - now) / 60))
         if not tabs:
             closed += 1
-            if pressed or (closed == 4 and not starting):
+            if own and closed % 30 == 0:
+                open_own_chrome()  # the user closed it: a minute later it is there again
+            elif not own and (pressed or (closed == 4 and not starting)):
                 log.warning('The bot\'s Chrome is not open. Open it with the "Etsy Chrome" shortcut (open_chrome.bat).')
             continue
         closed = 0
@@ -1209,10 +1289,15 @@ def wait_for_user(driver: WebDriver, why: str = "") -> None:
             for tab in targets:
                 tab_id = str(tab.get("id"))
                 take_back(driver, tab)
+                if old_page:
+                    old_page = False
+                    _store["guard"].before_navigation()
+                    driver.get(ETSY_LISTINGS_URL)
+                    time.sleep(3)
                 if not page_open(driver):
                     let_go(driver)
                     continue
-                if tab_id not in checked:
+                if tab_id not in checked and not own:  # a one-click laptop has one profile
                     found = tab_profile(driver)
                     if found.lower() != _store["profile"].lower() and not (not found and pressed):
                         driver.back()
@@ -1234,6 +1319,7 @@ def wait_for_user(driver: WebDriver, why: str = "") -> None:
                         let_go(driver)
                         continue
                 log.info("The account is open. The bot takes over.")
+                tell_page(waiting="")
                 return
         except HumanCheckTimeout:
             raise
@@ -1258,6 +1344,7 @@ def wait_if_closed(driver: WebDriver) -> None:
 
 def open_store(
     cfg: dict, user_data: Path, vpncmd: Path, store_info: dict, guard: TrafficGuard, *, use_vpn: bool, check_ip: bool,
+    chrome: Optional[Path] = None,
 ) -> tuple[Optional[WebDriver], str]:
     """VPN and IP of the store, then wait for the user to open the account. Returns (driver, "") or (None, why not)."""
     name, profile = store_info["name"], store_info["chrome_profile"]
@@ -1281,12 +1368,14 @@ def open_store(
             if not ok:
                 return None, f"IP mismatch: expected {expected_ip}, this laptop has {shown or 'unknown'}"
     try:
-        folder = automation_user_data(user_data, profile)
+        # On a one-click laptop Chrome makes the profile itself when it opens for the first time.
+        folder = user_data if cfg.get("own_chrome") else automation_user_data(user_data, profile)
     except Exception as exc:
         return None, str(exc)
 
     _store.clear()
-    _store.update(port=port, name=name, profile=profile, folder=folder, ip=expected_ip, guard=guard, checked=set(), wrong=set())
+    _store.update(port=port, name=name, profile=profile, folder=folder, ip=expected_ip, guard=guard, checked=set(), wrong=set(),
+                  chrome=chrome if cfg.get("own_chrome") else None)
     driver = webdriver.Chrome.__new__(webdriver.Chrome)  # not attached to anything until the user has the account open
     try:
         wait_for_user(driver)
@@ -1948,7 +2037,7 @@ def step_2_fill_item_details(driver: WebDriver, row: ListingRow) -> None:
     time.sleep(0.5)
     dismiss_discard_modal(driver)
     if row.photos and not row.photos_done:
-        local_paths = download_photos(row)
+        local_paths = photos_of(row)
         if upload_photos(driver, local_paths):
             row.photos_done = True
             time.sleep(4)
@@ -3031,13 +3120,15 @@ def process_store(
     log.info("=" * 65)
 
     try:
-        driver, why = open_store(cfg, user_data, vpncmd, store_info, guard, use_vpn=use_vpn, check_ip=check_ip)
+        driver, why = open_store(cfg, user_data, vpncmd, store_info, guard, use_vpn=use_vpn, check_ip=check_ip,
+                                 chrome=chrome)
         if driver is None:
             log.error("%s: %s", store_name, why)
             mark(rows, "FAILED", why)
             return
 
         for idx, row in enumerate(rows, start=1):
+            tell_page(done=idx - 1, total=len(rows), sku=row.sku)
             log.info("--- Store %s | Row %d/%d | SKU: %s ---", store_name, idx, len(rows), row.sku)
             try:
                 wait_if_closed(driver)
@@ -3054,8 +3145,10 @@ def process_store(
                 log.exception("Failed row %d (%s): %s", row.row_number, row.sku, exc)
                 row.status = "FAILED"
                 row.detail = str(exc)
+            tell_page(done=idx)
             if on_progress:
                 on_progress()
+            fetch_photos_early(rows[idx] if idx < len(rows) else None)
             human_row_pause(idx, len(rows), pacing)
 
     except HumanCheckTimeout:
@@ -3169,7 +3262,7 @@ def _run_listings(args: argparse.Namespace, excel_path: Path) -> int:
             )
     except HumanCheckTimeout as exc:
         log.error("Stopped: %s", exc)
-        code = 3
+        code = 4 if isinstance(exc, EtsyAccessRestricted) else 3  # 4: the web app holds this shop until a person looked
     finally:
         created_path, remain_path = save_split()
         results_path = OUTPUT_DIR / f"results_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"

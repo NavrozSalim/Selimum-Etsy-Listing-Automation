@@ -185,6 +185,18 @@ The three Excel bots (`create_listing`, `price_stock`, `sku_replace`) never open
 Wait for the message before opening Chrome: a Chrome that is open on the wrong VPN or IP is closed first. The bot waits
 up to 2 hours, also when Etsy asks for a sign-in or human check halfway. At the end of a store its Chrome is closed.
 
+**One-click laptop** (set up from the app, see the Listing Runner README): there the bot opens its own Chrome on the
+listings page and asks you only when that page is not open after 45 seconds. Its store settings come from the file in
+`LISTING_BOT_STORES`, not from this folder's `stores.json`.
+
+## Remembered listings
+
+`price_stock` and `sku_replace` remember which listing has which SKU (`output/etsy_listing_ids.json`, or the laptop's
+`data` folder), so the next job opens the listing directly instead of searching for it. The SKU on the listing is always
+compared before anything is changed; when it does not match, the bot searches as before. Drafts are never remembered.
+
+Exit codes: 0 done, 2 some rows failed, 3 nobody finished a sign-in or check in time, 4 Etsy restricted the shop.
+
 ## Excel bot traffic controls
 
 The `create_listing`, `price_stock`, and `sku_replace` Excel jobs share pacing:

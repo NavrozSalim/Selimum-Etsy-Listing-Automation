@@ -207,7 +207,7 @@ class TrafficTests(unittest.TestCase):
         args = SimpleNamespace(store="", limit=0, no_vpn=True, skip_ip_check=True)
         out = self.root / "results"
         with patch.object(cl, "_load_config", return_value={}), patch.object(cl, "resolve_paths", return_value=(self.root,) * 3), patch.object(cl, "store_lookup", return_value={"name": "Test"}), patch.object(edit, "run_store_rows", side_effect=EtsyAccessRestricted("restricted")):
-            self.assertEqual(edit.run_job(args, source, rows, Mock(), out), 3)
+            self.assertEqual(edit.run_job(args, source, rows, Mock(), out), 4)
         book = load_workbook(next(out.glob("remain-to-update*.xlsx")), read_only=True)
         try:
             self.assertEqual(list(book.active.values), [("Store", "SKU"), ("Test", "blocked")])
